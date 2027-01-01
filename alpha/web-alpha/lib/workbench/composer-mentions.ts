@@ -1,0 +1,682 @@
+// Structured inline `@` resource mentions for the conversation composer.
+// Framework-free so editor serialization, draft storage, trigger detection, and prompt compilation
+// can be tested and reused cleanly across Web, Desktop, and future clients.
+
+export type MentionKind = "session" | "project" | "agent" | "device" | "file"
+
+export interface MentionBase {
+  kind: MentionKind
+  /** Stable unique identifier used to deduplicate items in pickers and compiled prompt guidance. */
+  key: string
+  /** Concise label rendered inside the inline pill. */
+  label: string
+  deviceId: string
+  deviceName: string
+  /** Semantic palette id (`DEVICE_COLOR_PALETTE`) for matching the sidebar device color dot. */
+  deviceColor?: string | null
+  deviceEncrypted?: boolean
+}
+
+export interface SessionMention extends MentionBase {
+  kind: "session"
+  sessionId: string
+  agent: string
+  agentName: string
+  cwd?: string
+}
+
+export interface ProjectMention extends MentionBase {
+  kind: "project"
+  cwd: string
+}
+
+export interface AgentMention extends MentionBase {
+  kind: "agent"
+  agentId: string
+  agentName: string
+}
+
+export interface DeviceMention extends MentionBase {
+  kind: "device"
+  platform?: string
+  presence?: "online" | "offline"
+}
+
+export interface FileMention extends MentionBase {
+  kind: "file"
+  path: string
+  isDir?: boolean
+}
+
+export type ComposerMention =
+  | SessionMention
+  | ProjectMention
+  | AgentMention
+  | DeviceMention
+  | FileMention
+
+// Participant chips belong to the group editor only. Resource serialization and
+// prompt compilation deliberately keep the narrower ComposerMention default.
+export type ParticipantMention = { kind: "participant"; key: string; label: string }
+export type InlineMention = ComposerMention | ParticipantMention
+
+export type ComposerSegment<M extends InlineMention = ComposerMention> =
+  | { type: "text"; text: string }
+  | { type: "mention"; mention: M }
+
+export interface AtTriggerMatch {
+  /** Offset of `@` inside the current text run before the caret. */
+  start: number
+  /** End offset (caret offset) inside the current text run. */
+  end: number
+  /** Search query immediately after `@` (without `@`). */
+  query: string
+}
+
+export interface CompilePromptContext {
+  /** Device id of the current conversation (used to highlight direct local access vs cross-device `orches`). */
+  currentDeviceId?: string | null
+  /** True when compiling for the built-in Orches web assistant (uses direct MCP tools instead of `orches` CLI). */
+  isOrchesAssistant?: boolean
+  /** Preferred locale for the compiled prompt wording. */
+  locale?: "zh-CN" | "en"
+}
+
+export type MentionOrigin = { deviceId?: string | null; deviceName?: string | null }
+
+export interface ParsedCompiledPrompt {
+  /** Lossless inline text & mention segments ready to render as composer-matched pills. */
+  segments: ComposerSegment[]
+  /** Deduplicated referenced mentions in order of declaration inside `<aa-refs>`. */
+  mentions: ComposerMention[]
+  /** Clean human-readable text (`@label` inline, `<aa-refs>` stripped) for copy, previews, and fold heuristics. */
+  displayText: string
+}
+
+/** Human-readable tooltip shared by both the live composer editor and sent message pills. */
+export function mentionTooltip(mention: ComposerMention): string {
+  switch (mention.kind) {
+    case "session":
+      return `${mention.label} · ${mention.agentName} · ${mention.deviceName}`
+    case "project":
+      return [mention.cwd, mention.deviceName].filter(Boolean).join(" · ")
+    case "agent":
+      return `${mention.agentName} (${mention.agentId}) · ${mention.deviceName}`
+    case "device":
+      return `${mention.deviceName} (${mention.deviceId})`
+    case "file":
+      return [mention.path, mention.deviceName].filter(Boolean).join(" · ")
+  }
+}
+
+const DRAFT_ENVELOPE_PREFIX = '{"__aaComposerDraft":1,'
+
+const VALID_KINDS = new Set<string>(["session", "project", "agent", "device", "file"])
+
+/** Merge adjacent text segments and strip empty text nodes. */
+export function normalizeSegments<M extends InlineMention>(segments: readonly ComposerSegment<M>[]): ComposerSegment<M>[] {
+  const out: ComposerSegment<M>[] = []
+  for (const seg of segments) {
+    if (seg.type === "text") {
+      if (!seg.text) continue
+      const prev = out[out.length - 1]
+      if (prev && prev.type === "text") {
+        prev.text += seg.text
+      } else {
+        out.push({ type: "text", text: seg.text })
+      }
+    } else {
+      out.push(seg)
+    }
+  }
+  return out
+}
+
+/** True when the segment list contains at least one inline mention pill. */
+export function hasMentions(segments: readonly ComposerSegment[]): boolean {
+  return segments.some((s) => s.type === "mention")
+}
+
+/** Join only the text segments (used for plain-text drafts and `/` command matching when there are no mentions). */
+export function segmentsToPlainText(segments: readonly ComposerSegment[]): string {
+  let out = ""
+  for (const seg of segments) {
+    if (seg.type === "text") out += seg.text
+  }
+  return out
+}
+
+/** True when there is either non-whitespace text or at least one mention pill. */
+export function hasComposerContent(segments: readonly ComposerSegment<InlineMention>[]): boolean {
+  return segments.some((s) => s.type === "mention" || s.text.trim().length > 0)
+}
+
+/** Fast structural equality for avoiding unnecessary editor DOM re-syncs. */
+export function segmentsEqual(a: readonly ComposerSegment<InlineMention>[], b: readonly ComposerSegment<InlineMention>[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    const sa = a[i]!
+    const sb = b[i]!
+    if (sa.type !== sb.type) return false
+    if (sa.type === "text" && sb.type === "text") {
+      if (sa.text !== sb.text) return false
+    } else if (sa.type === "mention" && sb.type === "mention") {
+      if (sa.mention.key !== sb.mention.key || sa.mention.label !== sb.mention.label) return false
+    }
+  }
+  return true
+}
+
+/** Join segments into clean readable text (`@label` for each mention pill, no `<aa-refs>` metadata). */
+export function segmentsToDisplayText(segments: readonly ComposerSegment[]): string {
+  let out = ""
+  for (const seg of segments) {
+    out += seg.type === "text" ? seg.text : `@${seg.mention.label}`
+  }
+  return out
+}
+
+/** Append injected plain text on a new line if the draft already has content. */
+export function appendTextToSegments(
+  segments: readonly ComposerSegment[],
+  text: string
+): ComposerSegment[] {
+  if (!text) return normalizeSegments(segments)
+  const current = normalizeSegments(segments)
+  if (!hasComposerContent(current)) {
+    return [{ type: "text", text }]
+  }
+  return normalizeSegments([...current, { type: "text", text: `\n${text}` }])
+}
+
+/**
+ * Append a previously sent or queued prompt back into the composer (used on rewind & queue edit).
+ * If `rawPrompt` uses the self-contained `<aa-refs>` format, its exact inline mention pills are restored;
+ * otherwise falls back to `appendTextToSegments`.
+ */
+export function appendPromptToSegments(
+  segments: readonly ComposerSegment[],
+  rawPrompt: string,
+  origin?: MentionOrigin
+): ComposerSegment[] {
+  if (!rawPrompt) return normalizeSegments(segments)
+  const parsed = parseCompiledComposerPrompt(rawPrompt, origin)
+  if (!parsed) return appendTextToSegments(segments, rawPrompt)
+  const current = normalizeSegments(segments)
+  if (!hasComposerContent(current)) {
+    return normalizeSegments(parsed.segments)
+  }
+  return normalizeSegments([...current, { type: "text", text: "\n" }, ...parsed.segments])
+}
+
+/** Encode composer segments for `localStorage` persistence while keeping plain-text drafts byte-compatible. */
+export function encodeComposerDraft(segments: readonly ComposerSegment[]): string {
+  const normalized = normalizeSegments(segments)
+  if (normalized.length === 0) return ""
+  if (!hasMentions(normalized)) {
+    return segmentsToPlainText(normalized)
+  }
+  return JSON.stringify({ __aaComposerDraft: 1, segments: normalized })
+}
+
+function isValidMention(value: unknown): value is ComposerMention {
+  if (!value || typeof value !== "object") return false
+  const m = value as Record<string, unknown>
+  if (
+    typeof m.kind !== "string" ||
+    !VALID_KINDS.has(m.kind) ||
+    typeof m.key !== "string" ||
+    typeof m.label !== "string" ||
+    typeof m.deviceId !== "string" ||
+    typeof m.deviceName !== "string"
+  ) {
+    return false
+  }
+  switch (m.kind) {
+    case "session":
+      return typeof m.sessionId === "string" && typeof m.agent === "string" && typeof m.agentName === "string"
+    case "project":
+      return typeof m.cwd === "string"
+    case "agent":
+      return typeof m.agentId === "string" && typeof m.agentName === "string"
+    case "device":
+      return true
+    case "file":
+      return typeof m.path === "string"
+    default:
+      return false
+  }
+}
+
+/** Decode either a structured v1 composer draft or a legacy plain-string draft. */
+export function decodeComposerDraft(raw: string, origin?: MentionOrigin): ComposerSegment[] {
+  if (!raw) return []
+  if (raw.startsWith(DRAFT_ENVELOPE_PREFIX)) {
+    try {
+      const parsed = JSON.parse(raw) as { __aaComposerDraft?: unknown; segments?: unknown }
+      if (parsed && parsed.__aaComposerDraft === 1 && Array.isArray(parsed.segments)) {
+        const out: ComposerSegment[] = []
+        for (const item of parsed.segments) {
+          if (!item || typeof item !== "object") continue
+          const rec = item as Record<string, unknown>
+          if (rec.type === "text" && typeof rec.text === "string") {
+            out.push({ type: "text", text: rec.text })
+          } else if (rec.type === "mention" && isValidMention(rec.mention)) {
+            out.push({ type: "mention", mention: rec.mention })
+          }
+        }
+        return normalizeSegments(out)
+      }
+    } catch {
+      // Fall through to plain text if corrupted.
+    }
+  }
+  const compiled = parseCompiledComposerPrompt(raw, origin)
+  if (compiled) return compiled.segments
+  return [{ type: "text", text: raw }]
+}
+
+const ASCII_EMAIL_LOCAL_CHAR = /[A-Za-z0-9._%+-]/
+
+/**
+ * Detect an active `@query` mention trigger immediately before the caret within a single text run.
+ * - Allows CJK / punctuation immediately before `@` (e.g. `请参考@会话`, `(@file)`).
+ * - Ignores email addresses (e.g. `user@example.com`, `a.b@c.io`).
+ * - Stops when whitespace is typed after `@` so regular prose never traps the picker open.
+ */
+export function detectAtTrigger(textBeforeCaret: string): AtTriggerMatch | null {
+  if (!textBeforeCaret) return null
+  for (let i = textBeforeCaret.length - 1; i >= 0; i--) {
+    const ch = textBeforeCaret[i]!
+    if (ch === "@") {
+      const query = textBeforeCaret.slice(i + 1)
+      if (query.length > 80) return null
+      if (i > 0 && ASCII_EMAIL_LOCAL_CHAR.test(textBeforeCaret[i - 1]!)) {
+        return null
+      }
+      return { start: i, end: textBeforeCaret.length, query }
+    }
+    if (/\s/.test(ch)) {
+      return null
+    }
+  }
+  return null
+}
+
+function escapeInlineLabel(label: string): string {
+  return label.replace(/\r\n|\r|\n/g, " ").replace(/\\/g, "\\\\").replace(/\]/g, "\\]")
+}
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\r/g, "&#13;")
+    .replace(/\n/g, "&#10;")
+}
+
+function unescapeXml(value: string): string {
+  return value.replace(/&(?:quot|apos|lt|gt|amp|#10|#13);/g, (entity) => {
+    switch (entity) {
+      case "&quot;":
+        return '"'
+      case "&apos;":
+        return "'"
+      case "&lt;":
+        return "<"
+      case "&gt;":
+        return ">"
+      case "&#10;":
+        return "\n"
+      case "&#13;":
+        return "\r"
+      case "&amp;":
+        return "&"
+      default:
+        return entity
+    }
+  })
+}
+
+function canonicalMentionKey(mention: ComposerMention): string {
+  switch (mention.kind) {
+    case "session":
+      return `session:${mention.deviceId}:${mention.sessionId}`
+    case "project":
+      return `project:${mention.deviceId}:${mention.cwd}`
+    case "agent":
+      return `agent:${mention.deviceId}:${mention.agentId}`
+    case "device":
+      return `device:${mention.deviceId}`
+    case "file":
+      return `file:${mention.deviceId}:${mention.path}`
+  }
+}
+
+function localPath(m: ComposerMention, ctx: CompilePromptContext) {
+  return !ctx.isOrchesAssistant && (m.kind === "file" || m.kind === "project") &&
+    !m.deviceEncrypted && Boolean(m.deviceId) && m.deviceId === ctx.currentDeviceId
+}
+
+function promptHint(mentions: ComposerMention[], ctx: CompilePromptContext) {
+  const zh = ctx.locale !== "en"
+  if (ctx.isOrchesAssistant) return zh ? "引用资源：请使用已挂载的 Agents Anywhere 工具按以下标识访问" : "Referenced resources: use your Agents Anywhere tools with these exact identifiers"
+  if (mentions.every((m) => localPath(m, ctx))) return zh ? "引用的本机资源，可直接访问本地路径" : "Referenced local resources on this device; access paths directly"
+  const hint = zh ? "引用资源：可用 orches CLI（详见 agents-anywhere skill 或 orches --help）查看或协同" : "Referenced resources: use orches CLI (see agents-anywhere skill or orches --help) to inspect or coordinate"
+  if (!mentions.some((m) => m.deviceEncrypted && m.deviceId !== ctx.currentDeviceId)) return hint
+  return hint + (zh ? "；带 encrypted=\"true\" 的端到端加密设备仅可在该设备本地访问" : "; refs with encrypted=\"true\" are E2EE and only accessible locally on that device")
+}
+
+function serializeRefElement(refId: string, mention: ComposerMention, context: CompilePromptContext): string {
+  const attrs: Array<[string, string]> = [
+    ["id", refId],
+    ["kind", mention.kind],
+  ]
+  if (!localPath(mention, context)) attrs.push(["device", mention.deviceId], ["device_name", mention.deviceName])
+  if (mention.deviceEncrypted) attrs.push(["encrypted", "true"])
+
+  switch (mention.kind) {
+    case "session":
+      attrs.push(["session", mention.sessionId], ["agent", mention.agent])
+      if (mention.cwd) attrs.push(["cwd", mention.cwd])
+      break
+    case "project":
+      attrs.push(["cwd", mention.cwd])
+      break
+    case "agent":
+      attrs.push(["agent", mention.agentId])
+      break
+    case "device":
+      if (mention.platform) attrs.push(["platform", mention.platform])
+      break
+    case "file":
+      attrs.push(["path", mention.path])
+      if (mention.isDir) attrs.push(["is_dir", "true"])
+      break
+  }
+
+  const attrStr = attrs.map(([k, v]) => `${k}="${escapeXmlAttr(v)}"`).join(" ")
+  return `<ref ${attrStr} />`
+}
+
+/**
+ * Compile structured composer segments into the self-contained prompt string sent to the agent.
+ * - Zero mentions: returns plain trimmed text byte-for-byte unchanged.
+ * - With mentions: writes compact inline `@[label](#rN)` anchors and appends a structured,
+ *   deduplicated `<aa-refs>...</aa-refs>` block that is both LLM-readable and deterministically
+ *   parsed back into composer-matched mention pills across Web, Desktop, iOS, and Android.
+ */
+export function compileComposerPrompt(
+  segments: readonly ComposerSegment[],
+  context: CompilePromptContext = {}
+): string {
+  const normalized = normalizeSegments(segments)
+  if (!hasMentions(normalized)) {
+    return segmentsToPlainText(normalized).trim()
+  }
+
+  const refIdByKey = new Map<string, string>()
+  const uniqueEntries: Array<{ id: string; mention: ComposerMention }> = []
+  let body = ""
+
+  for (const seg of normalized) {
+    if (seg.type === "text") {
+      body += seg.text
+    } else {
+      let refId = refIdByKey.get(seg.mention.key)
+      if (!refId) {
+        refId = `r${uniqueEntries.length + 1}`
+        refIdByKey.set(seg.mention.key, refId)
+        uniqueEntries.push({ id: refId, mention: seg.mention })
+      }
+      body += `@[${escapeInlineLabel(seg.mention.label)}](#${refId})`
+    }
+  }
+
+  const trimmedBody = body.trim()
+  const comment = "<!-- " + promptHint(uniqueEntries.map(({ mention }) => mention), context) + " -->"
+  const refLines = uniqueEntries.map(({ id, mention }) => serializeRefElement(id, mention, context))
+  return `${trimmedBody}\n\n<aa-refs>\n${comment}\n${refLines.join("\n")}\n</aa-refs>`
+}
+
+const AA_REFS_CLOSE = "</aa-refs>"
+const REF_ID_RE = /^r[1-9][0-9]*$/
+const REF_LINE_RE = /^<ref\s+([^>]+?)(?:\s*\/>|>([\s\S]*?)<\/ref>)$/
+const XML_ATTR_RE = /([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"/g
+
+export function parseXmlAttributes(rawAttrs: string): Record<string, string> | null {
+  const attrs: Record<string, string> = Object.create(null)
+  let cursor = 0
+  XML_ATTR_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = XML_ATTR_RE.exec(rawAttrs)) !== null) {
+    if (rawAttrs.slice(cursor, match.index).trim() !== "" || (cursor && cursor === match.index) || Object.hasOwn(attrs, match[1]!)) return null
+    attrs[match[1]!] = unescapeXml(match[2]!)
+    cursor = match.index + match[0].length
+  }
+  if (rawAttrs.slice(cursor).trim() !== "") return null
+  return attrs
+}
+
+function buildMentionFromAttrs(attrs: Record<string, string>, context: MentionOrigin, inline: string): { id: string; mention: ComposerMention } | null {
+  const id = attrs.id
+  const kind = attrs.kind
+  const label = attrs.label ?? inline
+  const local = (kind === "file" || kind === "project") && attrs.encrypted !== "true" &&
+    attrs.device === undefined && attrs.device_name === undefined
+  const deviceId = local ? context.deviceId ?? "" : attrs.device
+  const deviceName = local ? context.deviceName ?? deviceId : attrs.device_name
+  if (!id || !REF_ID_RE.test(id) || !kind || !VALID_KINDS.has(kind) || !label || (!local && (!deviceId || !deviceName))) {
+    return null
+  }
+  const base: Omit<MentionBase, "kind" | "key"> = {
+    label,
+    deviceId,
+    deviceName,
+    ...(attrs.color ? { deviceColor: attrs.color } : {}),
+    ...(attrs.encrypted === "true" ? { deviceEncrypted: true } : {}),
+  }
+
+  let mention: ComposerMention
+  switch (kind as MentionKind) {
+    case "session": {
+      if (!attrs.session || !attrs.agent) return null
+      mention = {
+        ...base,
+        kind: "session",
+        key: "",
+        sessionId: attrs.session,
+        agent: attrs.agent,
+        agentName: attrs.agent_name || attrs.agent,
+        ...(attrs.cwd ? { cwd: attrs.cwd } : {}),
+      }
+      break
+    }
+    case "project": {
+      if (!attrs.cwd) return null
+      mention = { ...base, kind: "project", key: "", cwd: attrs.cwd }
+      break
+    }
+    case "agent": {
+      if (!attrs.agent) return null
+      mention = { ...base, kind: "agent", key: "", agentId: attrs.agent, agentName: attrs.agent_name || attrs.agent }
+      break
+    }
+    case "device": {
+      const presence = attrs.presence === "online" || attrs.presence === "offline" ? attrs.presence : undefined
+      mention = {
+        ...base,
+        kind: "device",
+        key: "",
+        ...(attrs.platform ? { platform: attrs.platform } : {}),
+        ...(presence ? { presence } : {}),
+      }
+      break
+    }
+    case "file": {
+      if (!attrs.path) return null
+      mention = {
+        ...base,
+        kind: "file",
+        key: "",
+        path: attrs.path,
+        ...(attrs.is_dir === "true" ? { isDir: true } : {}),
+      }
+      break
+    }
+  }
+  mention.key = canonicalMentionKey(mention)
+  return { id, mention }
+}
+
+/**
+ * Scan inline `@[escapedLabel](#rN)` anchors in the message body, skipping fenced code blocks
+ * (` ``` ` or `~~~`) so literal code snippets are never misparsed as mentions.
+ */
+function parseBodyWithRefs(
+  body: string,
+  resolve: (id: string, label: string) => ComposerMention | undefined
+): { segments: ComposerSegment[]; matchedCount: number } {
+  const segments: ComposerSegment[] = []
+  let matchedCount = 0
+  let textStart = 0
+  let i = 0
+  let activeFence: { char: string; len: number } | null = null
+
+  const flushText = (end: number) => {
+    if (end > textStart) {
+      segments.push({ type: "text", text: body.slice(textStart, end) })
+    }
+  }
+
+  while (i < body.length) {
+    // Track fenced code blocks only at start of a line.
+    if (i === 0 || body[i - 1] === "\n") {
+      let lead = i
+      while (lead < body.length && lead - i < 3 && body[lead] === " ") lead++
+      const ch = body[lead]
+      if (ch === "`" || ch === "~") {
+        let runEnd = lead
+        while (runEnd < body.length && body[runEnd] === ch) runEnd++
+        const runLen = runEnd - lead
+        if (runLen >= 3) {
+          const lineEnd = body.indexOf("\n", runEnd)
+          const restOfLine = body.slice(runEnd, lineEnd < 0 ? body.length : lineEnd)
+          if (!activeFence) {
+            if (ch === "~" || !restOfLine.includes("`")) {
+              activeFence = { char: ch, len: runLen }
+              i = lineEnd < 0 ? body.length : lineEnd + 1
+              continue
+            }
+          } else if (activeFence.char === ch && runLen >= activeFence.len && restOfLine.trim() === "") {
+            activeFence = null
+            i = lineEnd < 0 ? body.length : lineEnd + 1
+            continue
+          }
+        }
+      }
+    }
+
+    if (!activeFence && body[i] === "@" && body[i + 1] === "[") {
+      // Scan escape-aware label inside @[...].
+      let j = i + 2
+      let closed = false
+      while (j < body.length) {
+        const c = body[j]!
+        if (c === "\\" && j + 1 < body.length && (body[j + 1] === "]" || body[j + 1] === "\\")) {
+          j += 2
+          continue
+        }
+        if (c === "]") {
+          closed = true
+          break
+        }
+        if (c === "\n" || c === "\r") break
+        j++
+      }
+      if (closed && body[j + 1] === "(" && body[j + 2] === "#") {
+        const closeParen = body.indexOf(")", j + 3)
+        if (closeParen > j + 3) {
+          const refId = body.slice(j + 3, closeParen)
+          const ref = resolve(refId, body.slice(i + 2, j).replace(/\\([\\\]])/g, "$1"))
+          if (ref) {
+            flushText(i)
+            segments.push({ type: "mention", mention: ref })
+            matchedCount++
+            i = closeParen + 1
+            textStart = i
+            continue
+          }
+        }
+      }
+    }
+
+    i++
+  }
+
+  flushText(body.length)
+  return { segments: normalizeSegments(segments), matchedCount }
+}
+
+/**
+ * Deterministically parse a compiled `<aa-refs>` user prompt back into inline text & mention pills.
+ * Returns `null` for plain text, pre-v1 messages, or any structurally invalid block so ordinary user
+ * messages are never altered or hidden.
+ */
+export function parseCompiledComposerPrompt(raw: string, context: MentionOrigin = {}): ParsedCompiledPrompt | null {
+  if (!raw || !raw.includes(AA_REFS_CLOSE)) return null
+  const trimmed = raw.replace(/\s+$/, "")
+  if (!trimmed.endsWith(AA_REFS_CLOSE)) return null
+
+  const closeIdx = trimmed.length - AA_REFS_CLOSE.length
+  const openTag = "<aa-refs>\n"
+  const openIdx = trimmed.lastIndexOf(openTag, closeIdx)
+  if (openIdx <= 0) return null
+
+  // Require `\n` immediately before `<aa-refs>\n` (either `\n\n<aa-refs>` or `\n<aa-refs>`).
+  if (trimmed[openIdx - 1] !== "\n") return null
+  const bodyEnd = openIdx >= 2 && trimmed[openIdx - 2] === "\n" ? openIdx - 2 : openIdx - 1
+  const body = trimmed.slice(0, bodyEnd)
+  if (!body.trim()) return null
+
+  const refsInner = trimmed.slice(openIdx + openTag.length, closeIdx)
+  const refs = new Map<string, Record<string, string>>()
+
+  for (const rawLine of refsInner.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (line.startsWith("<!--") && line.endsWith("-->")) continue
+    const match = REF_LINE_RE.exec(line)
+    if (!match) return null
+    const attrs = parseXmlAttributes(match[1]!)
+    if (!attrs?.id || refs.has(attrs.id)) return null
+    refs.set(attrs.id, attrs)
+  }
+
+  // Resolve labels only at actual inline anchors, never inside fenced examples.
+  const resolved = new Map<string, ComposerMention>()
+  const { segments, matchedCount } = parseBodyWithRefs(body, (id, label) => {
+    const attrs = refs.get(id)
+    if (!attrs) return
+    const mention = buildMentionFromAttrs(attrs, context, label)?.mention
+    if (mention && !resolved.has(id)) resolved.set(id, mention)
+    return mention
+  })
+  if (!matchedCount) return null
+  // Legacy declarations carry their own labels, even if an anchor was inside a code fence.
+  for (const [id, attrs] of refs) {
+    if (resolved.has(id)) continue
+    const legacy = buildMentionFromAttrs(attrs, context, "")
+    if (!legacy) return null
+    resolved.set(id, legacy.mention)
+  }
+  const mentions = Array.from(refs.keys(), (id) => resolved.get(id)!)
+
+  return {
+    segments,
+    mentions,
+    displayText: segmentsToDisplayText(segments),
+  }
+}

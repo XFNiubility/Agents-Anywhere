@@ -11,7 +11,22 @@ import { toast } from "sonner"
 import { useI18n } from "@/components/i18n-provider"
 import { TerminalExtraKeys } from "@/components/terminal/extra-keys"
 import { Button } from "@/components/ui/button"
-import { applyCtrl, keySequence, type ExtraKey, type KeyModifiers } from "@/lib/terminal/keys"
+import { openContextMenu } from "@/lib/platform/context-menu"
+import { getDesktopBridge } from "@/lib/platform/desktop"
+import { getMobileBridge, isNativeMobileBridgeActive } from "@/lib/mobile-embed/bridge"
+import { resolveTermKeyAction } from "@/lib/mobile-embed/term-keys"
+import {
+  applyCtrl,
+  detectTerminalHostPlatform,
+  isTerminalTypingKey,
+  keySequence,
+  resolveTerminalClipboardShortcut,
+  resolveTerminalRightClickAction,
+  terminalPasteShortcutLabel,
+  type ExtraKey,
+  type KeyModifiers,
+  type TerminalHostPlatform,
+} from "@/lib/terminal/keys"
 import {
   canType,
   controlledElsewhere,
@@ -40,6 +55,8 @@ const TOUCH_FONT = 12
 const MIN_VIEWER_FONT = 7
 /** Keystrokes within this window of a keyboard / IME / paste event count as typing (may auto-claim). */
 const TYPING_WINDOW_MS = 120
+/** Wait briefly for native browser/Electron `paste` before falling back to explicit clipboard read (zero double-paste). */
+const PASTE_FALLBACK_DELAY_MS = 80
 
 /** Holds the session created inside the effect so React can subscribe without setState-in-effect. */
 class SessionSlot {
@@ -95,19 +112,45 @@ function readTheme(host: HTMLElement): ITheme {
   return theme
 }
 
-function isTypingKey(ev: KeyboardEvent): boolean {
-  if (["Shift", "Control", "Alt", "Meta", "CapsLock"].includes(ev.key)) return false
-  // Copy shortcuts must keep working for viewers.
-  if ((ev.metaKey || ev.ctrlKey) && ["c", "C", "a", "A"].includes(ev.key)) return false
-  return true
+function currentHostPlatform(): TerminalHostPlatform {
+  return detectTerminalHostPlatform(
+    getDesktopBridge()?.platform,
+    typeof navigator === "undefined" ? undefined : navigator.platform,
+    typeof navigator === "undefined" ? undefined : navigator.userAgent,
+  )
 }
 
 async function writeClipboard(text: string): Promise<boolean> {
+  if (isNativeMobileBridgeActive()) {
+    getMobileBridge().copy(text)
+    return true
+  }
   try {
     await navigator.clipboard.writeText(text)
     return true
   } catch {
     return false
+  }
+}
+
+async function readClipboardText(): Promise<{ ok: true; text: string } | { ok: false }> {
+  const desktopRead = getDesktopBridge()?.clipboard?.readText
+  if (desktopRead) {
+    try {
+      const text = await desktopRead()
+      return { ok: true, text: typeof text === "string" ? text : "" }
+    } catch {
+      // Older Desktop shells or restricted contexts fall through to the Web Clipboard API.
+    }
+  }
+  if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
+    return { ok: false }
+  }
+  try {
+    const text = await navigator.clipboard.readText()
+    return { ok: true, text }
+  } catch {
+    return { ok: false }
   }
 }
 
@@ -129,6 +172,8 @@ export interface TerminalViewProps {
    * once, so it updates the attached row from here instead of showing a stale "controlled by".
    */
   onControl?: (control: { controller: TerminalInfo["controller"]; generation: number; you: boolean }) => void
+  /** Its program has ended. */
+  onExit?: (exit: { code: number | null; signal: string | null }) => void
 }
 
 export interface TerminalViewHandle {
@@ -149,6 +194,7 @@ export function TerminalView({
   extraKeys = true,
   fill = false,
   onControl,
+  onExit,
 }: TerminalViewProps) {
   const { t } = useI18n()
   const hostRef = useRef<HTMLDivElement>(null)
@@ -156,6 +202,8 @@ export function TerminalView({
   const termRef = useRef<Terminal | null>(null)
   /** Re-measure; `explicit` lifts a keep-size lock (the "fit to my window" button). */
   const relayoutRef = useRef<((explicit?: boolean) => void) | null>(null)
+  /** Route programmatic pastes through xterm.js (`term.paste`) with fresh typing intent. */
+  const pasteTextRef = useRef<((text: string) => void) | null>(null)
   // The list refreshes TerminalInfo after every resize; only the first size seeds the instance.
   const initialSizeRef = useRef({ cols: info.cols, rows: info.rows })
   const [slot] = useState(() => new SessionSlot())
@@ -175,6 +223,23 @@ export function TerminalView({
     onControlRef.current?.({ controller, generation, you })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controllerKey, generation, you, live])
+  const onExitRef = useRef(onExit)
+  useEffect(() => {
+    onExitRef.current = onExit
+  }, [onExit])
+  // A live terminal that nobody controls becomes ours right away: having to click "take over" (or type once) on an
+  // unowned PTY is needless. Once this window releases control it stays unowned — typing claims it again.
+  const autoClaimedRef = useRef(false)
+  const unowned = live && !!state && !state.readOnly && !state.you && state.controller === null
+  useEffect(() => {
+    const session = slot.session
+    if (!unowned || !session || autoClaimedRef.current || state?.claimPending) return
+    if (session.claim({ auto: true })) autoClaimedRef.current = true
+  }, [slot, state?.claimPending, unowned])
+  const exit = state?.status === "exited" ? state.exit : null
+  useEffect(() => {
+    if (exit) onExitRef.current?.(exit)
+  }, [exit])
   const coarse = useSyncExternalStore(
     (onChange) => {
       const mql = window.matchMedia("(pointer: coarse)")
@@ -230,6 +295,8 @@ export function TerminalView({
         disableStdin: true,
         allowProposedApi: false,
         macOptionIsMeta: true,
+        // Keep right-click from auto-selecting words on macOS so blank right-click reliably pastes.
+        rightClickSelectsWord: false,
         theme: readTheme(host),
       })
       const fit: FitAddon = new FitAddon()
@@ -371,15 +438,76 @@ export function TerminalView({
 
       // ── Input ──
       let lastTypingAt = -Infinity
+      let nativePasteSeq = 0
+      let pasteFallbackTimer: number | null = null
+      const clearPasteFallback = () => {
+        if (pasteFallbackTimer !== null) {
+          window.clearTimeout(pasteFallbackTimer)
+          pasteFallbackTimer = null
+        }
+      }
+      cleanups.push(clearPasteFallback)
+
       const markTyping = () => {
         lastTypingAt = performance.now()
       }
+      const pasteText = (text: string) => {
+        if (!text || !canType(session.getState())) return
+        if (ctrlRef.current) setCtrl(false)
+        markTyping()
+        term.paste(text)
+        term.focus()
+      }
+      pasteTextRef.current = pasteText
+      cleanups.push(() => {
+        if (pasteTextRef.current === pasteText) pasteTextRef.current = null
+      })
+
+      const hostPlatform = currentHostPlatform()
+      term.attachCustomKeyEventHandler((ev) => {
+        const action = resolveTerminalClipboardShortcut(ev, hostPlatform)
+        if (action === "copy") {
+          if (ev.type === "keydown" && term.hasSelection()) {
+            const text = term.getSelection()
+            if (text) {
+              ev.preventDefault()
+              void writeClipboard(text).then((ok) => ok && flashCopied())
+            }
+          }
+          return false
+        }
+        if (action === "paste") {
+          if (ev.type === "keydown" && !ev.repeat && canType(session.getState())) {
+            const seqBefore = nativePasteSeq
+            clearPasteFallback()
+            pasteFallbackTimer = window.setTimeout(() => {
+              pasteFallbackTimer = null
+              if (disposed || nativePasteSeq !== seqBefore || !canType(session.getState())) return
+              void readClipboardText().then((res) => {
+                if (disposed || nativePasteSeq !== seqBefore || !res.ok || !res.text) return
+                pasteText(res.text)
+              })
+            }, PASTE_FALLBACK_DELAY_MS)
+          }
+          return false
+        }
+        return true
+      })
+
       const onKeyDown = (ev: KeyboardEvent) => {
         markTyping()
-        if (!canType(session.getState()) && isTypingKey(ev)) session.noteBlockedTyping()
+        if (!canType(session.getState()) && isTerminalTypingKey(ev)) session.noteBlockedTyping()
+      }
+      const onPaste = () => {
+        nativePasteSeq += 1
+        clearPasteFallback()
+        if (ctrlRef.current) setCtrl(false)
+        markTyping()
       }
       termEl.addEventListener("keydown", onKeyDown, true)
-      for (const type of ["compositionend", "paste", "beforeinput"] as const) {
+      termEl.addEventListener("paste", onPaste, true)
+      cleanups.push(() => termEl.removeEventListener("paste", onPaste, true))
+      for (const type of ["compositionend", "beforeinput"] as const) {
         termEl.addEventListener(type, markTyping, true)
         cleanups.push(() => termEl.removeEventListener(type, markTyping, true))
       }
@@ -398,15 +526,6 @@ export function TerminalView({
         dataSub.dispose()
         binarySub.dispose()
       })
-
-      // Copy on selection (mouse). Touch uses the long-press toolbar instead.
-      const onMouseUp = () => {
-        if (!term.hasSelection()) return
-        const text = term.getSelection()
-        if (text) void writeClipboard(text).then((ok) => ok && flashCopied())
-      }
-      termEl.addEventListener("mouseup", onMouseUp)
-      cleanups.push(() => termEl.removeEventListener("mouseup", onMouseUp))
 
       // ── Touch (coarse pointers only, bound to the terminal element only) ──
       if (touch) {
@@ -532,6 +651,26 @@ export function TerminalView({
     type: (data) => void session?.input(data, { intent: "type" }),
     toggleCtrl: () => setCtrl(!ctrlRef.current),
   }))
+
+  const nativeTermKeyRef = useRef({ handleKey, session, setCtrl })
+  useEffect(() => {
+    nativeTermKeyRef.current = { handleKey, session, setCtrl }
+  })
+  useEffect(() => {
+    if (!isNativeMobileBridgeActive()) return
+    return getMobileBridge().on("term.key", (msg) => {
+      const action = resolveTermKeyAction(msg)
+      const cur = nativeTermKeyRef.current
+      if (action.kind === "toggle_ctrl") {
+        cur.setCtrl(!ctrlRef.current)
+      } else if (action.kind === "key") {
+        cur.handleKey(action.key, action.mods)
+      } else if (action.kind === "text") {
+        cur.setCtrl(false)
+        void cur.session?.input(action.data, { intent: "type" })
+      }
+    })
+  }, [])
   const handleCopySelection = async () => {
     const term = termRef.current
     if (!term) return
@@ -542,15 +681,158 @@ export function TerminalView({
     else toast.error(t("common.copyFailed"))
   }
 
+  const handlePasteClipboard = async () => {
+    const res = await readClipboardText()
+    if (!res.ok) {
+      termRef.current?.focus()
+      toast.error(t("terminal.pasteFailed", { shortcut: terminalPasteShortcutLabel(currentHostPlatform()) }))
+      return
+    }
+    if (res.text) {
+      pasteTextRef.current?.(res.text)
+    } else {
+      termRef.current?.focus()
+    }
+  }
+
   const status = state?.status ?? "connecting"
   const typing = state ? canType(state) : false
   const elsewhere = state ? controlledElsewhere(state) : false
   const controllerName = state?.controller?.label || t("terminal.anotherDevice")
 
   return (
-    <div className={cn("flex min-w-0 flex-col gap-2", className)}>
+    <div className={cn("flex min-w-0 max-w-full flex-col overflow-hidden", fill ? "gap-0" : "gap-2", className)}>
+      {info.mode !== "pty" && (
+        <p
+          className={cn(
+            "bg-banner px-3 py-2 text-xs text-banner-foreground",
+            fill ? "border-t border-border/60" : "rounded-xl"
+          )}
+        >
+          {t("terminal.noPty")}
+        </p>
+      )}
+
+      {state?.takeoverPrompt && (
+        <div
+          className={cn(
+            "flex flex-wrap items-center gap-2 bg-surface-raised px-3 py-2 text-xs",
+            fill ? "border-t border-border/60" : "rounded-xl"
+          )}
+        >
+          <span className="text-foreground">{t("terminal.takeOverPrompt", { name: controllerName })}</span>
+          <span className="ml-auto flex flex-wrap gap-1.5">
+            <Button size="xs" onClick={() => session?.claim({ keepSize: false })}>
+              {t("terminal.takeOver")}
+            </Button>
+            <Button size="xs" variant="outline" onClick={() => session?.claim({ keepSize: true })}>
+              {t("terminal.takeOverKeepSize")}
+            </Button>
+            <Button size="xs" variant="ghost" onClick={() => session?.dismissTakeoverPrompt()}>
+              {t("common.cancel")}
+            </Button>
+          </span>
+        </div>
+      )}
+
+      {/* Terminal */}
+      <div
+        ref={hostRef}
+        className={cn(
+          "relative overflow-auto bg-background",
+          fill ? "min-h-0 flex-1 border-t border-border/60 px-3.5 py-1.5" : "min-h-40 h-[min(64dvh,560px)] rounded-xl p-1",
+          status !== "live" && status !== "exited" && "opacity-80"
+        )}
+      >
+        <div
+          ref={termElRef}
+          data-layout="viewer"
+          onContextMenu={(e) => {
+            const term = termRef.current
+            const hasSel = Boolean(term?.hasSelection())
+            const action = resolveTerminalRightClickAction({
+              shiftKey: e.shiftKey,
+              isMobileBridge: isNativeMobileBridgeActive(),
+              hasSelection: hasSel,
+              canType: Boolean(typing && session),
+              controlledElsewhere: Boolean(elsewhere && status === "live" && !state?.readOnly),
+            })
+            if (action !== "menu") {
+              e.preventDefault()
+              e.stopPropagation()
+              if (action === "copy") void handleCopySelection()
+              else if (action === "paste") void handlePasteClipboard()
+              else if (action === "takeover") session?.noteBlockedTyping()
+              return
+            }
+            openContextMenu(e, [
+              {
+                id: "copy",
+                label: t("terminal.copy"),
+                icon: "copy",
+                disabled: !hasSel,
+                onSelect: () => void handleCopySelection(),
+              },
+              {
+                id: "paste",
+                label: t("contextMenu.paste"),
+                icon: "clipboard-paste",
+                disabled: !typing || !session,
+                onSelect: () => void handlePasteClipboard(),
+              },
+              {
+                id: "select-all",
+                label: t("contextMenu.selectAll"),
+                icon: "check-square",
+                disabled: !term,
+                onSelect: () => term?.selectAll(),
+              },
+              { type: "separator" },
+              {
+                id: "clear",
+                label: t("contextMenu.clearTerminal"),
+                icon: "eraser",
+                disabled: !term,
+                onSelect: () => term?.clear(),
+              },
+            ])
+          }}
+          className={cn(
+            "h-full w-full data-[layout=viewer]:h-auto data-[layout=viewer]:w-max data-[layout=viewer]:min-w-full",
+            coarse && "touch-pan-x select-none"
+          )}
+        />
+        {copyAt && (
+          <div
+            className="absolute z-10 -translate-x-1/2 -translate-y-full"
+            style={{ left: copyAt.x, top: Math.max(36, copyAt.y - 8) }}
+          >
+            <Button size="xs" onClick={() => void handleCopySelection()}>
+              <CopyIcon />
+              {t("terminal.copy")}
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {elsewhere && status === "live" && !state?.readOnly && (
+        <p
+          className={cn(
+            "text-xs text-muted-foreground",
+            fill ? "border-t border-border/60 px-3 py-1" : "px-1"
+          )}
+        >
+          {t("terminal.viewOnlyHint")}
+        </p>
+      )}
+
       {/* Status / control bar */}
-      <div className="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-xl bg-background px-3 py-1.5 text-xs">
+      <div
+        className={cn(
+          "flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3.5 py-1.5 text-xs",
+          fill ? "min-h-8 border-t border-border/60 bg-card" : "min-h-9 rounded-xl bg-background px-4"
+        )}
+      >
         <span className="flex items-center gap-1.5 text-muted-foreground">
           {(status === "connecting" || status === "reconnecting" || state?.claimPending) && (
             <LoaderCircleIcon className="size-3.5 animate-spin" />
@@ -573,7 +855,10 @@ export function TerminalView({
             (state?.exit?.signal
               ? t("terminal.exitedSignal", { signal: state.exit.signal })
               : t("terminal.exited", { code: state?.exit?.code ?? 0 }))}
-          {status === "closed" && t("terminal.closed")}
+          {status === "closed" &&
+            (state?.error
+              ? t("terminal.closedWithError", { error: state.error })
+              : t("terminal.closed"))}
         </span>
         {state && status === "live" && state.cols > 0 && (
           <span className="tabular-nums text-muted-foreground">
@@ -582,7 +867,7 @@ export function TerminalView({
         )}
         {copied && <span className="text-muted-foreground">{t("terminal.copied")}</span>}
         <span className="ml-auto flex items-center gap-1.5">
-          {status === "reconnecting" && (
+          {(status === "reconnecting" || status === "closed") && (
             <Button size="xs" variant="outline" onClick={() => session?.reconnectNow()}>
               <RefreshCwIcon />
               {t("terminal.reconnectNow")}
@@ -606,69 +891,14 @@ export function TerminalView({
             </Button>
           )}
           {status === "live" && state?.you && (
-            <Button size="xs" variant="outline" onClick={() => session?.release()}>
+            <Button size="xs" variant={fill ? "ghost" : "outline"} className={fill ? "text-muted-foreground hover:text-foreground" : undefined} onClick={() => session?.release()}>
               {t("terminal.release")}
             </Button>
           )}
         </span>
       </div>
 
-      {info.mode !== "pty" && (
-        <p className="rounded-xl bg-banner px-3 py-2 text-xs text-banner-foreground">{t("terminal.noPty")}</p>
-      )}
-
-      {state?.takeoverPrompt && (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl bg-surface-raised px-3 py-2 text-xs">
-          <span className="text-foreground">{t("terminal.takeOverPrompt", { name: controllerName })}</span>
-          <span className="ml-auto flex flex-wrap gap-1.5">
-            <Button size="xs" onClick={() => session?.claim({ keepSize: false })}>
-              {t("terminal.takeOver")}
-            </Button>
-            <Button size="xs" variant="outline" onClick={() => session?.claim({ keepSize: true })}>
-              {t("terminal.takeOverKeepSize")}
-            </Button>
-            <Button size="xs" variant="ghost" onClick={() => session?.dismissTakeoverPrompt()}>
-              {t("common.cancel")}
-            </Button>
-          </span>
-        </div>
-      )}
-
-      {/* Terminal */}
-      <div
-        ref={hostRef}
-        className={cn(
-          "relative min-h-40 overflow-auto rounded-xl bg-background p-1",
-          fill ? "flex-1" : "h-[min(64dvh,560px)]",
-          status !== "live" && status !== "exited" && "opacity-80"
-        )}
-      >
-        <div
-          ref={termElRef}
-          data-layout="viewer"
-          className={cn(
-            "h-full w-full data-[layout=viewer]:h-auto data-[layout=viewer]:w-max data-[layout=viewer]:min-w-full",
-            coarse && "touch-pan-x select-none"
-          )}
-        />
-        {copyAt && (
-          <div
-            className="absolute z-10 -translate-x-1/2 -translate-y-full"
-            style={{ left: copyAt.x, top: Math.max(36, copyAt.y - 8) }}
-          >
-            <Button size="xs" onClick={() => void handleCopySelection()}>
-              <CopyIcon />
-              {t("terminal.copy")}
-            </Button>
-          </div>
-        )}
-      </div>
-
-      {elsewhere && status === "live" && !state?.readOnly && (
-        <p className="px-1 text-xs text-muted-foreground">{t("terminal.viewOnlyHint")}</p>
-      )}
-
-      {extraKeys && coarse && status === "live" && !state?.readOnly && (
+      {!isNativeMobileBridgeActive() && extraKeys && coarse && status === "live" && !state?.readOnly && (
         <TerminalExtraKeys
           disabled={!typing}
           ctrlActive={ctrlActive}

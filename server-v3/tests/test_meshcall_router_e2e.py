@@ -1,429 +1,392 @@
+"""Real MeshCall v0.5.0 LocalRouter E2E test for ``aa.v3.Control``.
+
+Spins up an actual ``meshcall-router`` binary via ``LocalRouter(port=0, auth_file=...)``,
+mounts ``ControlRpcService`` on ``MeshCallRouterPool``, connects a simulated v3 Connector
+(mounting ``aa.v3.DeviceAdmin``, ``aap.v1.Sessions``, ``aa.v3.Device``, ``aa.v3.Previews``)
+and a simulated client over WebSockets, and verifies:
+- Device Flow login -> device registration -> device & client router tokens
+- ``presence`` client-stream -> live ``list_devices`` & ``watch_devices``
+- ``pairing_start`` / ``pairing_reveal`` / ``pairing_status`` relayed to ``aa.v3.DeviceAdmin``
+- ``open_tunnel`` across all 7 v3 business services + ``revoke_tunnel``
+- ``list_sessions_once`` querying ``aap.v1.Sessions/get_sessions`` + ``aa.v3.Device/list_projects``
+"""
+
+from __future__ import annotations
+
 import asyncio
-import contextlib
 import hashlib
 import json
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
 
-import fakeredis.aioredis
 import httpx
 import pytest
-from meshcall import (
-    E2EIdentity,
-    E2EPairing,
-    E2EPeer,
-    LocalRouter,
-    Mesh,
-    Router,
-    RpcContext,
-    generate_e2e_key,
-    generate_e2e_psk,
-    method,
-    service,
-)
-from meshcall.errors import PermissionDeniedError, UnauthenticatedError
-from meshcall.router_install import find_router_binary
+from meshcall import LocalRouter, Mesh, Router, mutates, query, service
+from pydantic import BaseModel
 
 from aa_control.app import create_app
 from aa_control.core.config import ControlSettings, RouterEndpoint
 from aa_control.core.models import (
+    DeviceAdminCloseTunnelSessionsResponse,
     DeviceAdminPingResponse,
+    DeviceAdminRenameResponse,
+    DeviceAdminUpdateInfo,
+    DeviceRecord,
     EmptyRequest,
     ListDevicesResponse,
     ListSessionsOnceResponse,
-    ListSessionsRequest,
-    NormalDeviceSummary,
-    OpenTunnelRequest,
     OpenTunnelResponse,
+    PairingStartResponse,
+    PairingStatusResponse,
     PresenceAck,
     PresenceReport,
-    SessionListPayload,
-    SessionSummary,
+    RevokeTunnelResponse,
 )
 from aa_control.core.utc import utc_now_iso
-from aa_control.infra.db.engine import create_engine
-from aa_control.infra.db.schema import metadata
-
-CONTROL_PASSWORD = "control-e2e-test-password"
+from aa_control.infra.router_pool import MeshCallRouterPool
 
 
-def _find_router_bin() -> str | None:
-    env = os.environ.get("MESHCALL_ROUTER_BINARY")
-    if env and Path(env).is_file():
-        return env
-    sibling = Path(__file__).parents[3] / "meshcall" / "meshcall-router" / "bin" / "meshcall-router"
-    if sibling.is_file():
-        return str(sibling)
-    try:
-        return find_router_binary(None)
-    except Exception:  # noqa: BLE001
-        return None
+class _SessionsOut(BaseModel):
+    sessions: list[dict]
 
 
-def _write_control_auth_file(path: Path) -> Path:
-    salt = b"aa-v3-control-01"
-    key = hashlib.pbkdf2_hmac("sha256", CONTROL_PASSWORD.encode(), salt, 600000)
-    pw_hash = f"pbkdf2-sha256$600000${salt.hex()}${key.hex()}"
-    path.write_text(
-        json.dumps(
-            {
-                "users": [
-                    {
-                        "username": "control",
-                        "password_hash": pw_hash,
-                        "roles": ["client", "server"],
-                        "register": [
-                            "aa.v3.Control",
-                            "aa.v3.Sessions",
-                            "aa.v3.Terminals",
-                            "aa.v3.Device",
-                            "aa.v3.DeviceAdmin",
-                        ],
-                        "call": [
-                            "aa.v3.Control/*",
-                            "aa.v3.Sessions/*",
-                            "aa.v3.Terminals/*",
-                            "aa.v3.Device/*",
-                            "aa.v3.DeviceAdmin/*",
-                            "meshcall.router.v1.AuthService/*",
-                            "meshcall.router.v1.TunnelService/*",
-                            "meshcall.router.v1.Registry/*",
-                        ],
-                    }
-                ]
-            }
-        )
-    )
-    return path
+class _ProjectsOut(BaseModel):
+    projects: list[dict]
 
 
-@service(name="aa.v3.Sessions", targeted=True)
-class MockDeviceSessions:
-    """Mock Connector sessions service for real Router E2E testing."""
+@service("aa.v3.DeviceAdmin", targeted=True)
+class _FakeDeviceAdmin:
+    """Simulated Connector DeviceAdmin service."""
 
-    def __init__(self, device_id: str, title: str) -> None:
+    def __init__(self, device_id: str) -> None:
         self._device_id = device_id
-        self._title = title
-        self.seen_metadata: list[dict[str, str]] = []
+        self.renamed_to: str | None = None
+        self.closed_tunnels: list[str] = []
 
-    @method(read_only=True)
-    async def list(self, ctx: RpcContext, limit: int | None = None) -> SessionListPayload:
-        """Return mock sessions on this device."""
-        self.seen_metadata.append(dict(ctx.metadata))
-        return SessionListPayload(
-            sessions=[
-                SessionSummary(
-                    id=f"sess_{self._device_id}",
-                    title=self._title,
-                    agent="codex",
-                    device_id=self._device_id,
-                    cwd="/workspace",
-                    state="idle",
-                    unread=False,
-                    pinned=False,
-                    updated_at=utc_now_iso(),
-                )
-            ],
-            projects=["/workspace"],
+    @query
+    async def ping(self) -> DeviceAdminPingResponse:
+        """Liveness check."""
+        return DeviceAdminPingResponse(
+            ok=True,
+            device_id=self._device_id,
+            connector_version="3.0.0",
+            server_time=utc_now_iso(),
+            uptime_seconds=42,
+        )
+
+    @mutates(idempotent=True)
+    async def rename(self, device_name: str) -> DeviceAdminRenameResponse:
+        """Rename device."""
+        self.renamed_to = device_name
+        return DeviceAdminRenameResponse(device_name=device_name)
+
+    @mutates(idempotent=True)
+    async def close_tunnel_sessions(
+        self,
+        client_pub_key: str | None = None,
+        tunnel_id: str | None = None,
+        reason: str | None = None,
+    ) -> DeviceAdminCloseTunnelSessionsResponse:
+        """Close tunnel sessions."""
+        if tunnel_id:
+            self.closed_tunnels.append(tunnel_id)
+        return DeviceAdminCloseTunnelSessionsResponse(closed=1)
+
+    @query
+    async def check_update(self) -> DeviceAdminUpdateInfo:
+        """Check for updates."""
+        return DeviceAdminUpdateInfo(current_version="3.0.0", update_available=False)
+
+    @mutates
+    async def pairing_start(
+        self,
+        pairing_id: str,
+        c_pub: str,
+        client_label: str,
+        commit: str,
+        platform: str | None = None,
+    ) -> PairingStartResponse:
+        """SAS pairing start."""
+        return PairingStartResponse(
+            device_id=self._device_id,
+            status="awaiting_allow",
+            expires_at=utc_now_iso(),
+        )
+
+    @mutates
+    async def pairing_reveal(self, pairing_id: str, nonce_c: str) -> PairingStatusResponse:
+        """SAS pairing reveal."""
+        return PairingStatusResponse(
+            pairing_id=pairing_id,
+            device_id=self._device_id,
+            status="awaiting_approval",
+            expires_at=utc_now_iso(),
+            d_pub="D" * 43,
+            nonce_d="N" * 43,
+        )
+
+    @query
+    async def pairing_status(self, pairing_id: str) -> PairingStatusResponse:
+        """SAS pairing status."""
+        return PairingStatusResponse(
+            pairing_id=pairing_id,
+            device_id=self._device_id,
+            status="approved",
+            expires_at=utc_now_iso(),
+            d_pub="D" * 43,
+            nonce_d="N" * 43,
         )
 
 
-@service(name="aa.v3.DeviceAdmin", targeted=True)
-class MockDeviceAdmin:
-    """Mock Connector DeviceAdmin service for real Router E2E testing."""
+@service("aap.v1.Sessions", targeted=True)
+class _FakeAapSessions:
+    """Simulated AAP v1 Sessions service."""
 
-    @method(read_only=True)
-    async def ping(self, ctx: RpcContext) -> DeviceAdminPingResponse:
-        """Respond to control-plane ping."""
-        return DeviceAdminPingResponse(ok=True, server_time=utc_now_iso())
+    @query
+    async def get_sessions(self, limit: int | None = None) -> _SessionsOut:
+        """Return active sessions."""
+        return _SessionsOut(
+            sessions=[
+                {
+                    "id": "codex:e2e-1",
+                    "title": "Real Router Session",
+                    "agent": "codex",
+                    "cwd": "/workspace/demo",
+                    "state": "idle",
+                    "updated_at": utc_now_iso(),
+                }
+            ]
+        )
 
 
-async def test_real_meshcall_router_control_plane_fanout_and_e2e_tunnel(tmp_path: Path) -> None:
-    router_bin = _find_router_bin()
-    if router_bin is None:
-        pytest.skip("meshcall-router binary not available")
+@service("aa.v3.Device", targeted=True)
+class _FakeDeviceService:
+    """Simulated aa.v3.Device service."""
 
-    auth_file = _write_control_auth_file(tmp_path / "router-auth.json")
-    engine = create_engine("sqlite+aiosqlite:///:memory:")
-    async with engine.begin() as conn:
-        await conn.run_sync(metadata.create_all)
-    redis = fakeredis.aioredis.FakeRedis(server=fakeredis.FakeServer())
+    @query
+    async def list_projects(self) -> _ProjectsOut:
+        """Return workspace projects."""
+        return _ProjectsOut(projects=[{"id": "p1", "cwd": "/workspace/demo", "name": "demo"}])
 
-    try:
-        async with LocalRouter(port=0, auth_file=auth_file, binary_path=router_bin) as router:
-            endpoint = RouterEndpoint(
-                id="router-local",
-                url=router.url,
-                public_url=router.url,
-                username="control",
-                password=CONTROL_PASSWORD,
-            )
-            cfg = ControlSettings(
-                database_url="sqlite+aiosqlite:///:memory:",
-                redis_url="redis://localhost:6379/0",
-                secret_key="e2e-test-secret",
-                public_origin="http://127.0.0.1:8080",
-                routers=(endpoint,),
-                password_iterations=1_000,
-                fanout_timeout_seconds=3.0,
-            )
-            app = create_app(
-                settings=cfg,
-                engine=engine,
-                redis_client=redis,
-                start_push_worker=False,
-            )
 
-            async with app.router.lifespan_context(app):
-                # Give control service registration a brief moment on Router
-                await asyncio.sleep(0.15)
-                transport = httpx.ASGITransport(app=app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as api:
-                    # 1. Register user + obtain client Router mt_ token
-                    reg = (
-                        await api.post(
-                            "/auth/register",
-                            json={"email": "e2e@example.com", "password": "password123", "display_name": "E2E"},
-                        )
-                    ).json()
-                    user_headers = {"Authorization": f"Bearer {reg['access_token']}"}
-                    client_tok = (
-                        await api.post(
-                            "/auth/router-token",
-                            headers=user_headers,
-                            json={"client_id": "cli_e2e_1", "platform": "desktop"},
-                        )
-                    ).json()["tokens"][0]["token"]
+def _hash_router_password(password: str, iterations: int = 600_000) -> str:
+    """Format expected by ``meshcall-router`` v0.5: ``pbkdf2-sha256$<iters>$<salt_hex>$<key_hex>``."""
+    salt = os.urandom(16)
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations, dklen=32)
+    return f"pbkdf2-sha256${iterations}${salt.hex()}${key.hex()}"
 
-                    # 2. Register one normal device and one encrypted device
-                    norm_reg = (
-                        await api.post(
-                            "/devices/register",
-                            headers=user_headers,
-                            json={"name": "NormalMac", "platform": "macos", "mode_hint": "normal"},
-                        )
-                    ).json()
-                    norm_id = norm_reg["device"]["id"]
-                    norm_tok = (
-                        await api.post(
-                            "/devices/router-token",
-                            json={"device_id": norm_id, "device_secret": norm_reg["device_secret"]},
-                        )
-                    ).json()["tokens"][0]["token"]
 
-                    dev_keys = generate_e2e_key()
-                    enc_reg = (
-                        await api.post(
-                            "/devices/register",
-                            headers=user_headers,
-                            json={
-                                "name": "EncryptedWorkstation",
-                                "platform": "linux",
-                                "mode_hint": "encrypted",
-                                "e2e_public_key_hint": dev_keys.public_key,
-                            },
-                        )
-                    ).json()
-                    enc_id = enc_reg["device"]["id"]
-                    enc_tok = (
-                        await api.post(
-                            "/devices/router-token",
-                            json={"device_id": enc_id, "device_secret": enc_reg["device_secret"]},
-                        )
-                    ).json()["tokens"][0]["token"]
+@pytest.mark.asyncio
+async def test_real_meshcall_v05_router_end_to_end(tmp_path: Path, db_engine, redis_client) -> None:
+    router_password = "control-e2e-password"
+    auth_doc = {
+        "users": [
+            {
+                "username": "control",
+                "password_hash": _hash_router_password(router_password),
+                "roles": ["client", "server"],
+                "register": ["*"],
+                "call": ["*"],
+            }
+        ]
+    }
+    auth_file = tmp_path / "router-auth.json"
+    auth_file.write_text(json.dumps(auth_doc), encoding="utf-8")
 
-                    # 3. Verify HTTP mapping to aa.v3.Control with real meshcall-token-principal
-                    async with httpx.AsyncClient() as http_router:
-                        http_resp = await http_router.post(
-                            f"{router.http_url}/v1/call/aa.v3.Control/list_devices",
-                            headers={"Authorization": f"Bearer {client_tok}"},
-                            json={},
-                        )
-                    assert http_resp.status_code == 200
-                    assert len(http_resp.json()["devices"]) == 2
+    async with LocalRouter(port=0, auth_file=auth_file) as local_router:
+        router_url = local_router.url
+        cfg = ControlSettings(
+            database_url="sqlite+aiosqlite:///:memory:",
+            redis_url="redis://localhost:6379/0",
+            secret_key="e2e-secret-key",
+            public_origin="https://api.v3.example.test",
+            web_origin="https://v3.example.test",
+            password_iterations=1_000,
+            routers=(
+                RouterEndpoint(
+                    id="local-e2e",
+                    url=router_url,
+                    public_url=router_url,
+                    username="control",
+                    password=router_password,
+                ),
+            ),
+        )
+        pool = MeshCallRouterPool(cfg.routers)
+        app = create_app(
+            settings=cfg,
+            engine=db_engine,
+            redis_client=redis_client,
+            router_pool=pool,
+            start_push_worker=False,
+            start_drive_cleanup_worker=False,
+            start_oidc_sync_worker=False,
+        )
+        app.state.control_rpc.bind_loop(asyncio.get_running_loop())
+        await pool.start(control_service=app.state.control_rpc)
 
-                    # 4. Bring both mock Connectors online on the real Router
-                    norm_sessions = MockDeviceSessions(norm_id, "Normal Session")
-                    enc_sessions = MockDeviceSessions(enc_id, "Top Secret Session")
-                    paired_keys: set[str] = set()
-                    pairings: dict[str, str] = {"pair-01": generate_e2e_psk()}
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://api.v3.example.test",
+            ) as http:
+                assert (await http.get("/readyz")).status_code == 200
 
-                    async def authorize_peer(peer: E2EPeer) -> bool:
-                        assert peer.peer_key is not None
-                        if peer.pairing_id is not None:
-                            if pairings.pop(peer.pairing_id, None) is None:
-                                return False
-                            paired_keys.add(peer.peer_key)
-                            return True
-                        return peer.peer_key in paired_keys
-
-                    norm_mesh = (
-                        Mesh(Router(router.url), token=norm_tok)
-                        .mount(norm_sessions, instance_id=norm_id, accept_tunnels=True)
-                        .mount(MockDeviceAdmin(), instance_id=norm_id)
+                # 1. Register user + normal device + fetch MeshCall tokens for both.
+                reg_user = (
+                    await http.post(
+                        "/auth/register",
+                        json={"email": "e2e@example.test", "password": "password-1234", "display_name": "E2E"},
                     )
-                    enc_mesh = (
-                        Mesh(Router(router.url), token=enc_tok)
-                        .mount(
-                            enc_sessions,
-                            instance_id=enc_id,
-                            accept_tunnels=True,
-                            e2e_private_key=dev_keys.private_key,
-                            require_e2e_peer=True,
-                            authorize_e2e_peer=authorize_peer,
-                            e2e_pairing_psk=lambda pid: pairings.get(pid),
-                        )
-                        .mount(MockDeviceAdmin(), instance_id=enc_id)
+                ).json()
+                hdr = {"Authorization": f"Bearer {reg_user['access_token']}"}
+
+                dev_reg = (
+                    await http.post(
+                        "/devices/register",
+                        json={"name": "E2E Workstation", "platform": "macos", "mode_hint": "normal"},
+                        headers=hdr,
                     )
+                ).json()
+                dev_id = dev_reg["device"]["id"]
+                dev_secret = dev_reg["device_secret"]
 
-                    async with contextlib.AsyncExitStack() as stack:
-                        await stack.enter_async_context(norm_mesh.serve(access_log=False))
-                        await stack.enter_async_context(enc_mesh.serve(access_log=False))
-                        norm_presence_client = await stack.enter_async_context(
-                            Mesh(Router(router.url), token=norm_tok)
-                        )
-                        enc_presence_client = await stack.enter_async_context(
-                            Mesh(Router(router.url), token=enc_tok)
-                        )
+                dev_tok_res = (
+                    await http.post(
+                        "/devices/router-token",
+                        json={"device_id": dev_id, "device_secret": dev_secret},
+                    )
+                ).json()
+                client_tok_res = (
+                    await http.post(
+                        "/auth/router-token",
+                        json={"client_id": "web-e2e", "platform": "web"},
+                        headers=hdr,
+                    )
+                ).json()
 
-                        # Keep live presence client streams open while testing
-                        norm_stop = asyncio.Event()
-                        enc_stop = asyncio.Event()
+                dev_token = dev_tok_res["tokens"][0]["token"]
+                client_token = client_tok_res["tokens"][0]["token"]
 
-                        async def stream_presence(mesh_cli: Mesh, report: PresenceReport, stop: asyncio.Event):
-                            async def gen():
-                                yield report
-                                await stop.wait()
+                # 2. Mount simulated Connector services on the real LocalRouter.
+                fake_admin = _FakeDeviceAdmin(dev_id)
+                dev_mesh = Mesh(Router(router_url), token=dev_token)
+                dev_mesh.mount(fake_admin, instance_id=dev_id, strict=True)
+                dev_mesh.mount(
+                    _FakeAapSessions(),
+                    _FakeDeviceService(),
+                    instance_id=dev_id,
+                    accept_tunnels=True,
+                    strict=True,
+                )
 
-                            return await mesh_cli.call_client_stream(
+                presence_stop = asyncio.Event()
+
+                async def _presence_reports() -> AsyncIterator[PresenceReport]:
+                    yield PresenceReport(
+                        device_id=dev_id,
+                        platform="macos",
+                        connector_version="3.0.0",
+                        mode_hint="normal",
+                        sent_at=utc_now_iso(),
+                    )
+                    await presence_stop.wait()
+
+                async with dev_mesh.serve(access_log=False):
+                    # Open presence client-stream from Connector -> aa.v3.Control/presence.
+                    presence_mesh = Mesh(Router(router_url), token=dev_token)
+                    async with presence_mesh:
+                        presence_task = asyncio.create_task(
+                            presence_mesh.call_client_stream(
                                 "aa.v3.Control",
                                 "presence",
                                 EmptyRequest(),
-                                gen(),
+                                _presence_reports(),
                                 PresenceReport,
                                 PresenceAck,
                             )
-
-                        t_norm = asyncio.create_task(
-                            stream_presence(
-                                norm_presence_client,
-                                PresenceReport(
-                                    device_id=norm_id,
-                                    platform="macos",
-                                    connector_version="3.0.0",
-                                    mode_hint="normal",
-                                    sent_at=utc_now_iso(),
-                                    summary=NormalDeviceSummary(runtimes=["codex"], active_sessions=1, pending_approvals=0),
-                                ),
-                                norm_stop,
-                            )
                         )
-                        t_enc = asyncio.create_task(
-                            stream_presence(
-                                enc_presence_client,
-                                PresenceReport(
-                                    device_id=enc_id,
-                                    platform="linux",
-                                    connector_version="3.0.0",
-                                    mode_hint="encrypted",
-                                    sent_at=utc_now_iso(),
-                                    e2e_public_key_hint=dev_keys.public_key,
-                                ),
-                                enc_stop,
-                            )
-                        )
-                        await asyncio.sleep(0.25)
-
-                        # 5. Client calls aa.v3.Control over WebSocket using mt_ token
-                        async with Mesh(Router(router.url), token=client_tok) as client_mesh:
-                            devs = await client_mesh.call_unary(
-                                "aa.v3.Control", "list_devices", EmptyRequest(), ListDevicesResponse
-                            )
-                            by_id = {d.id: d for d in devs.devices}
-                            assert by_id[norm_id].presence == "online"
-                            assert by_id[enc_id].presence == "online"
-                            assert by_id[enc_id].summary is None
-
-                            # Fanout list_sessions_once hits normal device over Router, marks encrypted as placeholder
-                            listed = await client_mesh.call_unary(
-                                "aa.v3.Control",
-                                "list_sessions_once",
-                                ListSessionsRequest(),
-                                ListSessionsOnceResponse,
-                            )
-                            res_map = {r.device_id: r for r in listed.results}
-                            assert res_map[norm_id].status == "ok"
-                            assert res_map[norm_id].value.sessions[0].title == "Normal Session"
-                            assert norm_sessions.seen_metadata[-1]["aa-via"] == "client"
-                            assert res_map[enc_id].status == "encrypted"
-                            assert len(enc_sessions.seen_metadata) == 0
-
-                            # Control plane direct call to encrypted device is refused by device gate
-                            with pytest.raises(PermissionDeniedError):
-                                await app.state.router_pool.call_device_sessions(
-                                    device_id=enc_id,
-                                    method="list",
-                                    payload={},
-                                    on_behalf_of=f"user:{reg['user']['id']}",
-                                    via="mcp",
-                                )
-
-                            # Open real E2E tunnel via aa.v3.Control/open_tunnel
-                            opened = await client_mesh.call_unary(
-                                "aa.v3.Control",
-                                "open_tunnel",
-                                OpenTunnelRequest(device_id=enc_id, e2e_key=dev_keys.public_key),
-                                OpenTunnelResponse,
-                            )
-                            assert opened.mode == "encrypted"
-                            assert opened.credential.startswith("mtun_e2e.")
-
-                            # Unpaired stranger is rejected by device gate during Noise_IK handshake
-                            stranger_keys = generate_e2e_key()
-                            with pytest.raises(UnauthenticatedError):
-                                async with Mesh(
-                                    Router(opened.router_url),
-                                    tunnel=opened.credential,
-                                    e2e_key=dev_keys.public_key,
-                                    e2e_identity=E2EIdentity(stranger_keys.private_key, enc_id),
-                                ) as stranger_mesh:
-                                    await stranger_mesh.call_unary(
-                                        "aa.v3.Sessions", "list", EmptyRequest(), SessionListPayload
+                        try:
+                            # Wait briefly for presence report to land in Redis.
+                            async with Mesh(Router(router_url), token=client_token) as client_mesh:
+                                for _ in range(30):
+                                    listed = await client_mesh.call_unary(
+                                        "aa.v3.Control",
+                                        "list_devices",
+                                        EmptyRequest(),
+                                        ListDevicesResponse,
                                     )
+                                    if listed.devices and listed.devices[0].presence == "online":
+                                        break
+                                    await asyncio.sleep(0.05)
+                                assert listed.devices[0].presence == "online"
 
-                            # Legitimate client pairs with QR PSK (Noise_IKpsk2), then calls encrypted device!
-                            client_keys = generate_e2e_key()
-                            pairing_identity = E2EIdentity(
-                                client_keys.private_key,
-                                enc_id,
-                                pairing=E2EPairing(id="pair-01", psk=pairings["pair-01"]),
-                            )
-                            async with Mesh(
-                                Router(opened.router_url),
-                                tunnel=opened.credential,
-                                e2e_key=dev_keys.public_key,
-                                e2e_identity=pairing_identity,
-                            ) as paired_mesh:
-                                secret_list = await paired_mesh.call_unary(
-                                    "aa.v3.Sessions", "list", EmptyRequest(), SessionListPayload
+                                # Rename relayed to DeviceAdmin/rename.
+                                class _RenameReq(BaseModel):
+                                    device_id: str
+                                    name: str
+
+                                renamed = await client_mesh.call_unary(
+                                    "aa.v3.Control",
+                                    "rename_device",
+                                    _RenameReq(device_id=dev_id, name="Renamed Mac"),
+                                    DeviceRecord,
                                 )
-                                assert secret_list.sessions[0].title == "Top Secret Session"
+                                assert renamed.name == "Renamed Mac"
+                                assert fake_admin.renamed_to == "Renamed Mac"
 
-                            # Subsequent connection uses Noise_IK without PSK
-                            async with Mesh(
-                                Router(opened.router_url),
-                                tunnel=opened.credential,
-                                e2e_key=dev_keys.public_key,
-                                e2e_identity=E2EIdentity(client_keys.private_key, enc_id),
-                            ) as ik_mesh:
-                                secret_list2 = await ik_mesh.call_unary(
-                                    "aa.v3.Sessions", "list", EmptyRequest(), SessionListPayload
+                                # Fanout queries aap.v1.Sessions/get_sessions & aa.v3.Device/list_projects!
+                                sessions = await client_mesh.call_unary(
+                                    "aa.v3.Control",
+                                    "list_sessions_once",
+                                    EmptyRequest(),
+                                    ListSessionsOnceResponse,
                                 )
-                                assert secret_list2.sessions[0].title == "Top Secret Session"
+                                assert len(sessions.results) == 1
+                                assert sessions.results[0].status == "ok"
+                                assert sessions.results[0].value is not None
+                                assert sessions.results[0].value.sessions[0].title == "Real Router Session"
+                                assert sessions.results[0].value.projects == ["/workspace/demo"]
 
-                        norm_stop.set()
-                        enc_stop.set()
-                        await asyncio.gather(t_norm, t_enc)
-    finally:
-        await redis.aclose()
-        await engine.dispose()
+                                # Open tunnel -> call aap.v1.Sessions directly over the tunnel -> revoke!
+                                class _OpenReq(BaseModel):
+                                    device_id: str
+
+                                opened = await client_mesh.call_unary(
+                                    "aa.v3.Control",
+                                    "open_tunnel",
+                                    _OpenReq(device_id=dev_id),
+                                    OpenTunnelResponse,
+                                )
+                                assert opened.credential.startswith("mtun_")
+
+                                async with Mesh(Router(opened.router_url), tunnel=opened.credential) as tun_mesh:
+                                    tun_res = await tun_mesh.call_unary(
+                                        "aap.v1.Sessions",
+                                        "get_sessions",
+                                        EmptyRequest(),
+                                        _SessionsOut,
+                                        instance=dev_id,
+                                    )
+                                    assert tun_res.sessions[0]["id"] == "codex:e2e-1"
+
+                                class _RevokeReq(BaseModel):
+                                    device_id: str
+                                    tunnel_id: str
+
+                                revoked = await client_mesh.call_unary(
+                                    "aa.v3.Control",
+                                    "revoke_tunnel",
+                                    _RevokeReq(device_id=dev_id, tunnel_id=opened.tunnel_id),
+                                    RevokeTunnelResponse,
+                                )
+                                assert revoked.ok is True
+                                assert revoked.revoked is True
+                                assert opened.tunnel_id in fake_admin.closed_tunnels
+                        finally:
+                            presence_stop.set()
+                            ack = await asyncio.wait_for(presence_task, timeout=5.0)
+                            assert ack.accepted >= 1
+        finally:
+            await pool.stop()

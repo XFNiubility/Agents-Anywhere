@@ -3,10 +3,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import jwt
 
-from aa_control.core.entitlements import EntitlementMap, merge_entitlements
+from aa_control.core.entitlements import EntitlementMap, merge_entitlements, sanitize_entitlements
 from aa_control.core.errors import UnauthenticatedError
 
 # Asymmetric JWS algorithms only: never allow HS* or "none" in OIDC JWKS verification
@@ -36,6 +37,25 @@ class OidcDiscoveryDocument:
     end_session_endpoint: str | None = None
 
 
+MAX_AVATAR_URL_LENGTH = 2048
+
+
+def sanitize_avatar_url(raw: Any) -> str | None:
+    """Accept only safe http(s) avatar URLs up to 2048 chars (aligned with Tokens Anywhere)."""
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed or len(trimmed) > MAX_AVATAR_URL_LENGTH:
+        return None
+    try:
+        parsed = urlsplit(trimmed)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        return None
+    return trimmed
+
+
 @dataclass(frozen=True)
 class VerifiedOidcIdentity:
     """Normalized identity and entitlement claims extracted from a verified OIDC JWT."""
@@ -50,6 +70,11 @@ class VerifiedOidcIdentity:
     entitlements: EntitlementMap
     active_context: dict[str, Any] | None
     raw_claims: dict[str, Any]
+    avatar: str | None = None
+    has_avatar_claim: bool = False
+    has_plan_claim: bool = False
+    has_entitlements_claim: bool = False
+    raw_entitlements: EntitlementMap | None = None
 
 
 def inspect_jwt_header(
@@ -172,15 +197,24 @@ def verify_oidc_jwt_with_keys(
     display_name = _extract_display_name(claims, email=email, subject=subject)
     role = _extract_role(claims, role_claim=role_claim, admin_roles=admin_roles)
 
+    has_plan_claim = plan_claim in claims
     raw_plan = claims.get(plan_claim)
     plan = raw_plan.strip() if isinstance(raw_plan, str) and raw_plan.strip() else None
 
-    raw_entitlements = claims.get(entitlements_claim)
-    entitlements = merge_entitlements(
-        default_entitlements,
-        raw_entitlements if isinstance(raw_entitlements, Mapping) else None,
+    raw_entitlements_val = claims.get(entitlements_claim)
+    has_entitlements_claim = entitlements_claim in claims and (
+        raw_entitlements_val is None or isinstance(raw_entitlements_val, Mapping)
     )
-    active_context = _extract_active_context(claims.get("active_context"))
+    raw_entitlements = (
+        sanitize_entitlements(raw_entitlements_val if isinstance(raw_entitlements_val, Mapping) else None)
+        if has_entitlements_claim
+        else None
+    )
+    entitlements = merge_entitlements(default_entitlements, raw_entitlements)
+    active_context = extract_active_context(claims.get("active_context"))
+    has_avatar_claim = "picture" in claims or "avatar_url" in claims
+    raw_avatar = claims.get("picture") if "picture" in claims else claims.get("avatar_url")
+    avatar = sanitize_avatar_url(raw_avatar) if has_avatar_claim else None
 
     return VerifiedOidcIdentity(
         issuer=str(claims.get("iss") or issuer),
@@ -193,6 +227,11 @@ def verify_oidc_jwt_with_keys(
         entitlements=entitlements,
         active_context=active_context,
         raw_claims=dict(claims),
+        avatar=avatar,
+        has_avatar_claim=has_avatar_claim,
+        has_plan_claim=has_plan_claim,
+        has_entitlements_claim=has_entitlements_claim,
+        raw_entitlements=raw_entitlements,
     )
 
 
@@ -243,7 +282,20 @@ def _extract_role(
     return "member"
 
 
-def _extract_active_context(raw: Any) -> dict[str, Any] | None:
+def extract_oidc_role(
+    claims: Mapping[str, Any],
+    *,
+    role_claim: str,
+    admin_roles: Sequence[str],
+) -> Literal["admin", "member"] | None:
+    """Extract normalized role when the payload carries any recognized role/group claim."""
+    has_any = role_claim in claims or "roles" in claims or "groups" in claims or isinstance(claims.get("realm_access"), Mapping)
+    if not has_any:
+        return None
+    return _extract_role(claims, role_claim=role_claim, admin_roles=admin_roles)
+
+
+def extract_active_context(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, Mapping):
         return None
     ctx_type = raw.get("type")

@@ -8,8 +8,8 @@ import { toast } from "sonner"
 import { useI18n } from "@/components/i18n-provider"
 import { FullPageSpinner } from "@/components/spinner"
 import { Button } from "@/components/ui/button"
-import { completeTokensCallback } from "@/lib/assistant/tokens"
-import { useAssistant } from "@/lib/state/assistant-context"
+import { completeTokensCallback } from "@/lib/providers/tokens"
+import { useAccountProviders } from "@/lib/state/account-providers-context"
 import { useWorkbench } from "@/lib/state/workbench-context"
 
 function TokensCallbackInner() {
@@ -17,7 +17,7 @@ function TokensCallbackInner() {
   const router = useRouter()
   const params = useSearchParams()
   const { ready, activeAccount, getFreshAccessToken } = useWorkbench()
-  const { refreshTokens } = useAssistant()
+  const { refreshTokens } = useAccountProviders()
   const [error, setError] = useState<string | null>(null)
   const ranRef = useRef(false)
 
@@ -28,11 +28,11 @@ function TokensCallbackInner() {
   const staticError = !ready
     ? null
     : !activeAccount
-      ? "Please sign in to Agents Anywhere before connecting Tokens."
+      ? t("tokens.signInFirst")
       : errParam
         ? (params.get("error_description") ?? errParam)
         : !code || !state
-          ? "Missing authorization code or state from Tokens callback."
+          ? t("tokens.missingParams")
           : null
 
   useEffect(() => {
@@ -51,7 +51,7 @@ function TokensCallbackInner() {
         })
         await refreshTokens()
         toast.success(t("assistant.tokensConnected"))
-        router.replace(res.returnTo || "/assistant")
+        router.replace(res.returnTo || "/?settings=providers")
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
       }
@@ -61,10 +61,10 @@ function TokensCallbackInner() {
   const visibleError = staticError ?? error
   if (visibleError) {
     return (
-      <div className="flex min-h-svh flex-col items-center justify-center gap-4 px-6 text-center">
-        <p className="text-base font-medium">Tokens connection failed</p>
+      <div className="flex min-h-dvh flex-col items-center justify-center gap-4 px-6 text-center">
+        <p className="text-base font-medium">{t("tokens.connectFailed")}</p>
         <p className="max-w-md text-sm text-muted-foreground">{visibleError}</p>
-        <Button nativeButton={false} render={<Link href="/assistant?tab=config" />}>
+        <Button nativeButton={false} render={<Link href="/?settings=providers" />}>
           {t("common.back")}
         </Button>
       </div>
@@ -75,6 +75,9 @@ function TokensCallbackInner() {
 }
 
 export default function TokensCallbackPage() {
+  if (process.env.NEXT_PUBLIC_AA_MOBILE_EMBED === "1") {
+    return null
+  }
   return (
     <Suspense fallback={<FullPageSpinner />}>
       <TokensCallbackInner />

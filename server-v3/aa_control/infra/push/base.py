@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from loguru import logger
 
 
 @dataclass(frozen=True)
 class PushDeliveryEnvelope:
-    """Payload handed to a platform push provider (APNs / FCM / WebPush)."""
+    """Payload handed to a platform push provider (JPush / APNs / WebPush)."""
 
     job_id: str
     client_id: str
@@ -21,6 +21,20 @@ class PushDeliveryEnvelope:
     body: str | None
     session_id: str | None
     attempt: int
+    live_activity: dict[str, Any] | None = None
+    agent_id: str | None = None
+    device_color: str | None = None
+    event_id: str | None = None
+    interaction_id: str | None = None
+    interaction_role: str | None = None
+    blocking: bool | None = None
+    silent: bool | None = None
+    apns_environment: str | None = None
+    todo_done: int | None = None
+    todo_total: int | None = None
+    detail: str | None = None
+    user_id: str | None = None
+    push_token_version: str | None = None
 
 
 class PushProvider(Protocol):
@@ -64,7 +78,7 @@ class LoggingPushProvider:
     """Headless provider that logs dispatches without exposing private bodies.
 
     Used for platforms without a configured sender (desktop, web, or iOS/Android when
-    APNs/FCM credentials are absent): the notice is logged and dropped.
+    JPush/APNs credentials are absent): the notice is logged and dropped.
     """
 
     async def send(self, envelope: PushDeliveryEnvelope) -> None:

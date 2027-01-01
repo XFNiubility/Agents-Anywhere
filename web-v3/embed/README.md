@@ -1,6 +1,6 @@
-# 移动端渲染包（`web-v3/embed`，`aa.render/2`）
+# 移动端渲染包（`web-v3/embed`，历史 `aa.render/2`）
 
-iOS（`ios-v3/`）和 Android（`android-v3/`）用 WebView 加载的单文件 HTML：用 web-v3 自己的对话组件（`components/conversation/*`、`lib/timeline/store.ts`、Streamdown + Shiki）画消息流，用 web-v3 的 xterm.js 终端（`components/terminal/terminal-view.tsx` + `lib/terminal/bridge-transport.ts`）画终端。WebView 不联网：所有数据经 bridge 从原生层来，协议见 [docs/v3/mobile-bridge.md](../../docs/v3/mobile-bridge.md)。
+> **已由 `AA_MOBILE_EMBED=1`（`aa.native/3`）取代**：当前 iOS / Android 生产构建统一使用 `web-v3` 纯 Next.js 16 静态导出（`AA_MOBILE_EMBED=1 corepack yarn mobile:build`，输出 `web-v3/out-mobile/`），协议真相见 [docs/v3/mobile-bridge-v3.md](../../docs/v3/mobile-bridge-v3.md)。本目录仅保留历史 `aa.render/2` 单文件原型（旧草案已归档至 [docs/_deprecated/v3/mobile-bridge.md](../../docs/_deprecated/v3/mobile-bridge.md)）。
 
 ## 构建
 
@@ -57,5 +57,5 @@ corepack yarn embed:schema     # 由 src/protocol.ts 重新生成 protocol.schem
 ## 已知限制
 
 - 对话组件里的文字目前写死为中文（与 Web 端相同），`locale` 只影响渲染包自己的提示和终端。
-- Streamdown 的 HTML 清洗会去掉 `file://` 链接（Web 端同样显示为 `[blocked]`），所以 Agent 输出里的文件链接暂时点不了；`open_file` 目前来自工具步骤里的文件路径。要修需要给 `components/conversation/markdown.tsx` 的 Streamdown 放开 `file:` 协议。
+- Streamdown 的 HTML 清洗会去掉 `file://` 链接，Web 端和嵌入端都先在 Markdown 里改写成 `/file?path=…`（`lib/file-refs.ts`），再由链接处理器走 `open_file`，在侧边栏打开文件。
 - 没有在真机 WKWebView / Android WebView 上验证过（冒烟测试用的是 Chromium 无头浏览器，模拟 iOS 通道）。

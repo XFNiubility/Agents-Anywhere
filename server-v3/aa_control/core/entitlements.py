@@ -12,6 +12,10 @@ ENTITLEMENT_MAX_DEVICES = "aa.max_devices"
 ENTITLEMENT_DRIVE_QUOTA_MB = "aa.drive_quota_mb"
 ENTITLEMENT_DRIVE_TTL_DAYS = "aa.drive_ttl_days"
 ENTITLEMENT_DRIVE_MAX_FILE_MB = "aa.drive_max_file_mb"
+ENTITLEMENT_PREVIEW_ALLOW_PRIVATE = "aa.preview_allow_private"
+ENTITLEMENT_PREVIEW_ALLOW_PUBLIC = "aa.preview_allow_public"
+ENTITLEMENT_PREVIEW_MAX_ACTIVE = "aa.preview_max_active"
+ENTITLEMENT_PREVIEW_MAX_TTL_MINUTES = "aa.preview_max_ttl_minutes"
 
 
 def sanitize_entitlements(raw: Mapping[str, Any] | None) -> EntitlementMap:
@@ -97,6 +101,18 @@ class EntitlementSet:
 
     def drive_max_file_mb(self) -> int | None:
         return self.limit_or_none(ENTITLEMENT_DRIVE_MAX_FILE_MB)
+
+    def preview_allow_private(self) -> bool | None:
+        return self.get_bool(ENTITLEMENT_PREVIEW_ALLOW_PRIVATE)
+
+    def preview_allow_public(self) -> bool | None:
+        return self.get_bool(ENTITLEMENT_PREVIEW_ALLOW_PUBLIC)
+
+    def preview_max_active(self) -> int | None:
+        return self.limit_or_none(ENTITLEMENT_PREVIEW_MAX_ACTIVE)
+
+    def preview_max_ttl_minutes(self) -> int | None:
+        return self.limit_or_none(ENTITLEMENT_PREVIEW_MAX_TTL_MINUTES)
 
     def to_dict(self) -> EntitlementMap:
         return dict(self.values)

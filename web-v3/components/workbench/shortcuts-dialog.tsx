@@ -34,7 +34,6 @@ export function ShortcutsDialog({ open, onOpenChange }: { open: boolean; onOpenC
         [t("shortcuts.search"), [mod, "K"]],
         [t("shortcuts.newConversation"), [mod, shift, "O"]],
         [t("shortcuts.toggleSidebar"), [mod, "B"]],
-        [t("shortcuts.assistant"), [mod, "J"]],
         [t("shortcuts.settings"), [mod, ","]],
         [t("shortcuts.help"), [mod, "/"]],
       ],

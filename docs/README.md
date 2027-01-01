@@ -1,29 +1,21 @@
-# Agents Anywhere 文档
+# Agents Anywhere Documentation / 文档总入口
 
-选择要完成的任务，查看对应指南。首次使用可从安装客户端、登录和连接工作设备开始。
+Current main line / 当前主线：**Agents Anywhere v3**（`v3.0.1`，见 [发布说明](releases/3.0.1.md) 与 [CHANGELOG.md](../CHANGELOG.md)）。
 
-| 目标 | 文档 |
+仓库文档默认面向**有一定经验的开发者与 AI 编程工具**，提供完整中英双语版本，并通过 `scripts/docs-blocks.mjs` 实现跨文件、跨语言的**按块（Block）精准校对**。面向最终用户的通俗说明内置于客户端「帮助中心」（`/help`，遵循 `apple-ux-writing` 规范）。
+
+| Language / 语言 | Documentation Hub / 文档目录 |
 | --- | --- |
-| 安装客户端、登录、连接设备 | [安装与首次使用](getting-started.md) |
-| 查看每个版本改了什么 | [更新日志](../CHANGELOG.md) |
-| 查看 2.2.0 的接口变化与各端最低版本 | [2.2.0 发布说明](releases/2.2.0.md)（日期待定）；上一版见 [2.1.0](releases/2.1.0.md)，安装包记录见 [2.0.3](releases/2.0.3.md)，历史版本见 [2.0.0](releases/2.0.0.md) |
-| 部署自己的服务 | [Docker](../docker/README.md)、[Server](../server/README.md) |
-| 升级已有部署或从 v1 迁移 | [升级指南](upgrading.md) |
-| 版本号含义与发版规则 | [版本号规则](versioning.md) |
-| 源码运行与 headless 验证 | [开发指南](development.md) |
-| Desktop 开发、打包、签名 | [Desktop Workbench](../desktop-workbench/README.md) |
-| Desktop 环境准备与故障恢复 | [Connector 环境](desktop-connector-environment.md) |
-| Connector 走哪条网络、代理与证书排查 | [Connector 网络](connector-network.md) |
-| 接入无图形界面的机器 | [Connector](../connector/README.md) |
-| Android 构建 | [Android](../android/README.md) |
-| 架构和 API | [Server 架构](server-architecture.md)、[API](api/README.md) |
-| 使用统一原生 Plan、流式卡片和执行确认 | [Plan 使用与 API](api/planning.md)；[设计与实施计划](runtime-protocol/unified-plan-implementation-plan.md) |
-| 使用 Codex、Claude Code 目标模式 | [Goal 使用、API 与持久化](api/goals.md) |
-| DSH 大历史内存 | [实现与验证](dsh-snapshot-uploads.md) |
-| DSH 慢速历史上传 | [实现与验证](dsh-slow-upload.md)、[2.1.0 发布说明](releases/2.1.0.md) |
-| 长会话流式更新卡顿 | [客户端优化方案与验证](performance/streaming-timeline-83.md) |
-| Runtime 和本机协议 | [Runtime protocol](runtime-protocol/README.md)、[Timeline 工具身份](runtime-protocol/timeline-identity.md)、[本机协议](../contracts/local-machine/2.0/README.md)、[Codex IPC 接管](codex-ipc-takeover.md) |
+| **简体中文（`zh-CN`）** | **[中文开发者文档总目录 →](zh-CN/README.md)** · [全栈架构](zh-CN/architecture.md) · [微观设计决策](zh-CN/design-decisions.md) · [协议与契约](zh-CN/protocols-and-contracts.md) · [开发与排坑](zh-CN/development.md) · [环境变量与端口](zh-CN/env-and-ports.md) · [Orches 与 MCP](zh-CN/orches-and-mcp.md) |
+| **English (`en`)** | **[English Developer Docs Hub →](en/README.md)** · [Architecture](en/architecture.md) · [Design Decisions](en/design-decisions.md) · [Protocols & Contracts](en/protocols-and-contracts.md) · [Development](en/development.md) · [Env Vars & Ports](en/env-and-ports.md) · [Orches & MCP](en/orches-and-mcp.md) |
 
-当前开发版本为 2.2，开发主线为 `main`。API 路径使用 `/api/v2`，数据库修订号独立管理，版本号含义见[版本号规则](versioning.md)。已发布安装包的功能范围见发布说明。
+## Block-Aligned Bilingual Proofreading / 双语按块校对
 
-`docs/migrations/main-to-v2/` 保留早期迁移设计与历史基线。其旧版本号、移动端完成度和 Redis 策略不能替代当前升级指南。带 proposal、plan、target、gap 的文档描述设计或特定时间点的差距，使用前应与源码和契约核对。
+```bash
+node scripts/docs-blocks.mjs check           # CI 门禁：校验双语块映射、锁哈希、断链、镜像与版本号
+node scripts/docs-blocks.mjs map             # 查看全部 block_id 在中英文文档中的精确文件与行号映射
+node scripts/docs-blocks.mjs review --stale  # 仅输出发生变更/待校对的 block 中英对照
+node scripts/docs-blocks.mjs lock            # 校对完成后更新 docs/blocks.lock.json
+```
+
+> 历史 v2.x 与早期原型代码已归档至 Git 标签 `archive/deprecated-final`；已被现行实现取代的早期 v3 提案归档于 [`docs/_deprecated/v3/`](_deprecated/v3/)，均不参与构建与 CI。

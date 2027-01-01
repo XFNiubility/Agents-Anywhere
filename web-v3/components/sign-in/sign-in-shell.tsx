@@ -1,8 +1,35 @@
 "use client"
 
 import Link from "next/link"
+import { MoonIcon, SunIcon } from "lucide-react"
+import { useTheme } from "next-themes"
 
 import { BrandWordmark } from "@/components/brand-wordmark"
+import { useI18n } from "@/components/i18n-provider"
+import { LanguageButton } from "@/components/language-menu"
+import { Button } from "@/components/ui/button"
+
+/** Consistent top-right controls shared across `/sign-in`, `/claim`, `/oauth/authorize`, and OIDC callback. */
+export function AuthHeaderActions({ children }: { children?: React.ReactNode }) {
+  const { t } = useI18n()
+  const { resolvedTheme, setTheme } = useTheme()
+  return (
+    <div className="flex items-center gap-1.5">
+      {children}
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        aria-label={t("signIn.toggleTheme")}
+        onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
+      >
+        <SunIcon className="hidden size-4 dark:block" />
+        <MoonIcon className="block size-4 dark:hidden" />
+      </Button>
+      <LanguageButton />
+    </div>
+  )
+}
 
 /**
  * The sign-in pages' frame: brand wordmark at the top left (hover-free),
@@ -23,8 +50,8 @@ export function SignInShell({
   footer?: React.ReactNode
 }) {
   return (
-    <div className="flex min-h-svh flex-col">
-      <header className="flex items-center justify-between p-4">
+    <div className="flex min-h-dvh flex-col">
+      <header className="desktop-drag desktop-mac-standalone-header desktop-win-header-end flex h-14 shrink-0 items-center justify-between px-4">
         <Link
           href={homeHref}
           className="inline-flex h-8 items-center rounded-full px-2 text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -33,7 +60,7 @@ export function SignInShell({
         </Link>
         {headerEnd}
       </header>
-      <main className="flex flex-1 animate-in items-center justify-center px-6 py-8 duration-700 fade-in slide-in-from-bottom-3 motion-reduce:animate-none">
+      <main className="flex flex-1 animate-in flex-col items-center justify-center px-6 py-8 duration-700 fade-in slide-in-from-bottom-3 motion-reduce:animate-none">
         {children}
       </main>
       {/* Balances the header height so centred content stays optically centred. */}

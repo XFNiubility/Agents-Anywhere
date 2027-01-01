@@ -1,6 +1,7 @@
 "use client"
 
 import { EmptyState } from "@/components/console/page-header"
+import { Notice } from "@/components/field"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   Table,
@@ -37,6 +38,7 @@ export function DataTable<T>({
   formatError = defaultFormatError,
   empty,
   onRowClick,
+  onRowContextMenu,
   rowClassName,
   className,
 }: {
@@ -50,6 +52,7 @@ export function DataTable<T>({
   empty: React.ComponentProps<typeof EmptyState>
   /** Opens a row, e.g. its details; buttons inside cells stop the click. */
   onRowClick?: (row: T) => void
+  onRowContextMenu?: (row: T, event: React.MouseEvent<HTMLTableRowElement>) => void
   rowClassName?: (row: T) => string | undefined
   className?: string
 }) {
@@ -64,9 +67,9 @@ export function DataTable<T>({
   }
   if (error) {
     return (
-      <p className="py-10 text-center text-sm text-muted-foreground">
-        {formatError(error)}
-      </p>
+      <div className="p-2">
+        <Notice tone="error">{formatError(error)}</Notice>
+      </div>
     )
   }
   if (rows.length === 0) return <EmptyState {...empty} />
@@ -74,9 +77,12 @@ export function DataTable<T>({
   return (
     <Table className={className}>
       <TableHeader>
-        <TableRow>
+        <TableRow className="hover:bg-transparent">
           {columns.map((column) => (
-            <TableHead key={column.id} className={column.className}>
+            <TableHead
+              key={column.id}
+              className={cn("text-xs font-medium text-muted-foreground", column.className)}
+            >
               {column.header}
             </TableHead>
           ))}
@@ -87,6 +93,7 @@ export function DataTable<T>({
           <TableRow
             key={rowId(row)}
             onClick={onRowClick ? () => onRowClick(row) : undefined}
+            onContextMenu={onRowContextMenu ? (event) => onRowContextMenu(row, event) : undefined}
             className={cn("h-14", onRowClick && "cursor-pointer", rowClassName?.(row))}
           >
             {columns.map((column) => (

@@ -2,18 +2,24 @@ import "fake-indexeddb/auto"
 
 import { afterEach, describe, expect, it } from "vitest"
 
+import { normalizeCustomServerUrl } from "@/lib/api/control-http"
+import {
+  buildFactoryResetBackupPayload,
+  matchesFactoryResetPhrase,
+} from "@/components/desktop/factory-reset-dialog"
 import { exportPlaceholderParams } from "@/lib/platform/export-params"
 import {
   clientPlatform,
   clientTrustTier,
   controlFetchUrl,
+  EPHEMERAL_SECRET_PLACEHOLDER,
   KEYCHAIN_PLACEHOLDER,
   openSecret,
   sealSecret,
   type DesktopBridge,
 } from "@/lib/platform/desktop"
 import { matchRouteParams } from "@/lib/platform/route-params"
-import { buildWebTrustRecord } from "@/lib/mesh/pairing"
+import { buildTrustRecord } from "@/lib/mesh/pairing"
 import { vault } from "@/lib/storage/idb"
 
 /** Install a fake `window.aaDesktop` whose keychain is an in-memory map. */
@@ -62,14 +68,30 @@ describe("desktop platform bridge", () => {
     expect(controlFetchUrl("/api/control/auth/config")).toBe("/api/control/auth/config")
   })
 
-  it("keeps secrets in the keychain and only a placeholder in IndexedDB", async () => {
+  it("keeps secrets in the keychain and never writes plaintext to IndexedDB when keychain is unavailable", async () => {
     const keychain = installDesktopBridge()
     expect(await sealSecret("rt", "refresh-token")).toBe(KEYCHAIN_PLACEHOLDER)
     expect(keychain.get("rt")).toBe("refresh-token")
     expect(await openSecret("rt", KEYCHAIN_PLACEHOLDER)).toBe("refresh-token")
-    // Without a keychain the value stays where it was (browser behaviour).
+    // Without an OS keychain on Desktop, keep secrets ephemeral in memory instead of plaintext IDB.
     installDesktopBridge(false)
-    expect(await sealSecret("rt", "refresh-token")).toBe("refresh-token")
+    expect(await sealSecret("rt", "refresh-token")).toBe(EPHEMERAL_SECRET_PLACEHOLDER)
+    expect(await openSecret("rt", EPHEMERAL_SECRET_PLACEHOLDER)).toBe("refresh-token")
+  })
+
+  it("propagates keychain decrypt errors without wiping client identity or device trust", async () => {
+    const keychain = installDesktopBridge()
+    const first = await vault.getOrCreateClientIdentity()
+    await vault.saveDeviceTrust("acct_1", buildTrustRecord({ deviceId: "dev_keep", devicePub: "B".repeat(43) }))
+    ;(globalThis as { window: { aaDesktop: DesktopBridge } }).window.aaDesktop.secureStore.get = async () => {
+      throw new Error("keychain_decrypt_failed: Keychain locked")
+    }
+    await expect(vault.getOrCreateClientIdentity()).rejects.toThrow("keychain_decrypt_failed")
+    // Restore keychain and confirm both identity and paired device trust survived intact.
+    ;(globalThis as { window: { aaDesktop: DesktopBridge } }).window.aaDesktop.secureStore.get = async (k: string) =>
+      keychain.get(k) ?? null
+    expect((await vault.getOrCreateClientIdentity()).clientId).toBe(first.clientId)
+    expect(await vault.getDeviceTrust("acct_1", "dev_keep")).not.toBeNull()
   })
 
   it("stores the client private key and refresh tokens in the keychain through the vault", async () => {
@@ -107,13 +129,9 @@ describe("desktop platform bridge", () => {
 
   it("records paired devices with the desktop trust tier", async () => {
     installDesktopBridge()
-    const record = buildWebTrustRecord({
-      v: 1,
-      instance_id: "dev_1",
-      device_pub: "A".repeat(43),
-      pairing_id: "pair_1",
-      psk: "B".repeat(43),
-      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    const record = buildTrustRecord({
+      deviceId: "dev_1",
+      devicePub: "A".repeat(43),
     })
     expect(record.trust_tier).toBe("verified_app")
   })
@@ -131,5 +149,113 @@ describe("desktop static export routes", () => {
 
   it("pre-renders no placeholder params outside the desktop export", () => {
     expect(exportPlaceholderParams("deviceId")).toEqual([])
+  })
+})
+
+describe("custom self-hosted server URL normalization", () => {
+  it("normalizes bare domains and explicit HTTP/HTTPS addresses", () => {
+    expect(normalizeCustomServerUrl("aa.example.com")).toBe("https://aa.example.com")
+    expect(normalizeCustomServerUrl("https://aa.example.com/")).toBe("https://aa.example.com")
+    expect(normalizeCustomServerUrl("http://127.0.0.1:8790/")).toBe("http://127.0.0.1:8790")
+    expect(normalizeCustomServerUrl("https://aa.example.com/api/control/")).toBe("https://aa.example.com/api/control")
+  })
+
+  it("rejects empty, non-HTTP, credentialed, or parameterized addresses", () => {
+    for (const bad of [
+      "",
+      "   ",
+      "ftp://aa.example.com",
+      "https://user:pass@aa.example.com",
+      "https://aa.example.com?x=1",
+      "https://aa.example.com#frag",
+    ]) {
+      expect(() => normalizeCustomServerUrl(bad), bad).toThrow()
+    }
+  })
+})
+
+describe("Desktop factory reset confirmation & backup sanitization", () => {
+  it("matches exact localized phrase or ASCII RESET only", () => {
+    expect(matchesFactoryResetPhrase("恢复出厂设置", "恢复出厂设置")).toBe(true)
+    expect(matchesFactoryResetPhrase("  RESET  ", "恢复出厂设置")).toBe(true)
+    expect(matchesFactoryResetPhrase("reset", "RESET")).toBe(true)
+    expect(matchesFactoryResetPhrase("", "RESET")).toBe(false)
+    expect(matchesFactoryResetPhrase("恢复", "恢复出厂设置")).toBe(false)
+    expect(matchesFactoryResetPhrase("yes", "RESET")).toBe(false)
+  })
+
+  it("strips API keys and MCP tokens from renderer backup payload", () => {
+    const payload = buildFactoryResetBackupPayload({
+      preferences: {
+        orchesEnabled: true,
+        orchesAssistantEnabled: false,
+        assistantPrimary: false,
+        defaultServerUrl: "https://aa.example.com",
+        assistantApprovalMode: "ask",
+        assistantModel: {
+          source: "byok",
+          format: "openai-responses",
+          model: "gpt-5",
+          apiKey: "sk-secret-main",
+          baseUrl: "https://api.example.com",
+          thinking: "medium",
+          webSearch: false,
+        },
+        assistantByokModels: [
+          {
+            id: "byok-1",
+            name: "My Model",
+            format: "openai-responses",
+            model: "gpt-5",
+            apiKey: "sk-secret-byok",
+            baseUrl: "https://byok.example.com",
+          },
+        ],
+        assistantMcpServers: [
+          {
+            id: "mcp-1",
+            name: "Local MCP",
+            url: "http://127.0.0.1:4321",
+            token: "bearer-secret-mcp",
+            enabled: true,
+          },
+        ],
+        assistantExperimental: { jsExecution: false, controlledMode: false },
+      },
+      deviceProjectsMap: {
+        "local:dev-1": [
+          {
+            id: "p1",
+            cwd: "/Users/alice/code/app",
+            name: "app",
+            pinned: true,
+            sort_key: "V",
+            archived: false,
+            created_at: "2026-12-01T00:00:00Z",
+            updated_at: "2026-12-01T00:00:00Z",
+          },
+        ],
+      },
+      conversations: [
+        {
+          key: "local::offline::c1",
+          accountId: "local::offline",
+          id: "c1",
+          title: "Plan",
+          updatedAt: 1700000000000,
+          hash: "h1",
+          syncedHash: null,
+          encrypted: false,
+          messages: [{ role: "user", content: "hello" }],
+          settings: null,
+        },
+      ],
+    })
+    const json = JSON.stringify(payload)
+    expect(json).not.toContain("sk-secret-main")
+    expect(json).not.toContain("sk-secret-byok")
+    expect(json).not.toContain("bearer-secret-mcp")
+    expect(json).toContain("/Users/alice/code/app")
+    expect(json).toContain("Plan")
   })
 })

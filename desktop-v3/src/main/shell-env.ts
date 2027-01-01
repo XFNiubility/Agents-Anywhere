@@ -1,6 +1,8 @@
-// GUI apps on macOS / Linux start with a minimal PATH. Agents (claude, codex, agy, pi, npx …) are usually
-// installed through the user's shell profile (nvm, ~/.local/bin, Homebrew), so the managed connector gets the
-// environment of a login shell.
+/**
+ * Login shell environment lookup for GUI apps on macOS / Linux.
+ * GUI apps inherit a minimal PATH, while ACP agents (`claude`, `codex`, `agy`, `pi`, `npx`)
+ * live in nvm / Homebrew / ~/.local/bin configured by the user's shell profile.
+ */
 
 import { spawn } from "node:child_process";
 
@@ -28,38 +30,57 @@ function readFrom(shell: string): Promise<NodeJS.ProcessEnv | null> {
       clearTimeout(timer);
       resolve(value);
     };
-    // `env -0` keeps values with newlines intact; the marker skips anything the profile prints first.
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
     const child = spawn(shell, ["-ilc", `printf '%s' '${MARKER}'; env -0`], {
       stdio: ["ignore", "pipe", "ignore"],
+      detached: true,
       env,
     });
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      try {
+        if (child.pid) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // fallback to direct kill
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
       finish(null);
     }, TIMEOUT_MS);
-    child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString("utf8")));
+    timer.unref?.();
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+    });
     child.on("error", () => finish(null));
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (code !== 0 || !output.includes(MARKER)) return finish(null);
-      const env = parseEnvOutput(output);
-      finish(Object.keys(env).length > 0 ? env : null);
+      const parsed = parseEnvOutput(output);
+      finish(Object.keys(parsed).length > 0 ? parsed : null);
     });
   });
 }
 
-/** The login shell's environment merged over ours (ours wins for anything the app set explicitly). */
+/** Merges the login shell's environment with ours (keeping explicit app overrides while adopting shell PATH). */
 export async function loginShellEnv(): Promise<NodeJS.ProcessEnv> {
-  if (process.platform === "win32") return { ...process.env };
+  if (process.platform === "win32") {
+    const winEnv = { ...process.env };
+    delete winEnv.ELECTRON_RUN_AS_NODE;
+    return winEnv;
+  }
   for (const shell of [process.env.SHELL, "/bin/zsh", "/bin/bash"]) {
     if (!shell) continue;
     const env = await readFrom(shell);
     if (env) {
       const merged = { ...env, ...process.env };
       if (env.PATH) merged.PATH = env.PATH;
+      delete merged.ELECTRON_RUN_AS_NODE;
       return merged;
     }
   }
-  return { ...process.env };
+  const fallback = { ...process.env };
+  delete fallback.ELECTRON_RUN_AS_NODE;
+  return fallback;
 }

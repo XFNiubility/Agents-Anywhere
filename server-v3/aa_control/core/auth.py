@@ -4,10 +4,31 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
+
+AccessLevel = Literal["device", "full"]
+
+CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_CROCKFORD_SET = frozenset(CROCKFORD_ALPHABET)
+_WHITESPACE_OR_DASH_RE = re.compile(r"[\s-]+")
+
+
+def generate_device_user_code() -> str:
+    """Generate an 8-character Crockford Base32 user code formatted as ``XXXX-XXXX``."""
+    chars = "".join(secrets.choice(CROCKFORD_ALPHABET) for _ in range(8))
+    return f"{chars[:4]}-{chars[4:]}"
+
+
+def normalize_device_user_code(raw: str) -> str | None:
+    """Normalize an 8-character Crockford Base32 user code to ``XXXX-XXXX`` (O->0, I/L->1)."""
+    cleaned = _WHITESPACE_OR_DASH_RE.sub("", raw.upper()).replace("O", "0").replace("I", "1").replace("L", "1")
+    if len(cleaned) != 8 or any(ch not in _CROCKFORD_SET for ch in cleaned):
+        return None
+    return f"{cleaned[:4]}-{cleaned[4:]}"
 
 
 def hash_password(password: str, *, salt: str | None = None, iterations: int = 120_000) -> str:
@@ -37,7 +58,7 @@ def verify_password(password: str, stored: str, *, iterations: int = 120_000) ->
 
 
 def hash_secret_digest(raw_secret: str) -> str:
-    """SHA-256 hex digest used for stored refresh tokens, device secrets, and MCP tokens."""
+    """SHA-256 hex digest used for stored refresh tokens, device secrets, preview tickets, and MCP tokens."""
     return hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
 
 
@@ -55,12 +76,15 @@ def create_access_token(
     user_id: str,
     expires_in: int,
     token_type: str = "user",
+    access_level: AccessLevel = "full",
     extra: dict[str, Any] | None = None,
 ) -> str:
     header = {"alg": "HS256", "typ": "JWT"}
     payload: dict[str, Any] = {
         "sub": user_id,
         "typ": token_type,
+        "lvl": access_level,
+        "iat": int(time.time()),
         "exp": int(time.time()) + expires_in,
     }
     if extra:
@@ -78,6 +102,9 @@ def verify_access_token(
 ) -> dict[str, Any] | None:
     try:
         header_b64, payload_b64, sig = token.split(".", 2)
+        header = json.loads(_b64_decode(header_b64).decode("utf-8"))
+        if not isinstance(header, dict) or header.get("alg") != "HS256":
+            return None
         expected = _b64_bytes(
             hmac.new(secret_key.encode("utf-8"), f"{header_b64}.{payload_b64}".encode(), hashlib.sha256).digest()
         )
@@ -86,6 +113,8 @@ def verify_access_token(
         data = json.loads(_b64_decode(payload_b64).decode("utf-8"))
     except (ValueError, json.JSONDecodeError):
         return None
+    if not isinstance(data, dict):
+        return None
     if data.get("typ") != expected_type:
         return None
     if int(data.get("exp") or 0) < int(time.time()):
@@ -93,6 +122,16 @@ def verify_access_token(
     if not isinstance(data.get("sub"), str) or not data["sub"]:
         return None
     return data
+
+
+def is_self_signed_jwt_header(token: str) -> bool:
+    """Quickly inspect whether a JWT declares ``alg == HS256`` (server-v3 self-signed token)."""
+    try:
+        header_b64, _, _ = token.split(".", 2)
+        header = json.loads(_b64_decode(header_b64).decode("utf-8"))
+        return isinstance(header, dict) and header.get("alg") == "HS256"
+    except (ValueError, json.JSONDecodeError):
+        return False
 
 
 def verify_pkce_s256(code_verifier: str, code_challenge: str) -> bool:

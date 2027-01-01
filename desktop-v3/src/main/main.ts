@@ -1,387 +1,544 @@
-// Agents Anywhere v3 Desktop — main process.
-//
-// - Serves the bundled web-v3 workbench from `app://aa/` (never a remote URL: the app is a "verified app" in
-//   the E2EE model) and proxies control-plane HTTP for it.
-// - Supervises the local connector-v3 (Local-First, with its own local meshcall-router) as a background child.
-//   Closing the window keeps it running (tray); Quit stops it.
-// - Exposes a minimal bridge (`window.aaDesktop`, see `src/preload/preload.ts`): OS-keychain secrets, connector
-//   control, settings, openExternal.
+/**
+ * Agents Anywhere v3 Desktop — Electron main process entry (spec §2).
+ *
+ * Bootstraps channel identity, single-instance lock, privileged `app://` scheme, and mounts
+ * the Cordis v4 service & plugin DAG (`src/main/cordis/`):
+ *   desktopBus -> desktopSettings -> networkPolicy -> desktopWindow -> desktopSecrets
+ *     -> connector (ConnectorSupervisor + meshcall/cordis Fibers) -> updates
+ *     -> notifications / protocol / trayMenu / ipc
+ */
 
-import { app, BrowserWindow, ipcMain, Menu, nativeImage, net, protocol, safeStorage, session, shell, Tray, type IpcMainInvokeEvent, type MenuItemConstructorOptions } from "electron";
-import { readFileSync } from "node:fs";
+import { app, dialog, net, powerMonitor, protocol, session, shell } from "electron";
+import { chmodSync, readFileSync, statSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { IPC, type ConnectorStatus, type RegisterInput } from "../shared/bridge";
-import { APP_HOST, APP_ORIGIN, APP_SCHEME, controlProxyTarget, proxyRequest, serveStatic } from "./app-protocol";
-import { ConnectorManager } from "./connector-manager";
-import { DEEP_LINK_SCHEME, deepLinkFromArgv, deepLinkRoute } from "./deep-link";
-import { configPath, connectorDataDir, connectorEntry, iconPath, logDir, webRoot } from "./paths";
-import { SecureStore, type SecretCipher } from "./secure-store";
-import { SettingsStore } from "./settings-store";
-import { loginShellEnv } from "./shell-env";
+import { Context } from "cordis";
 
-const APP_NAME = "Agents Anywhere";
+import { APP_SCHEME } from "./app-protocol.js";
+import { getDesktopChannelProfile, resolveDesktopChannel } from "./channel.js";
+import {
+  DesktopBusService,
+  DesktopConnectorService,
+  DesktopIpcPlugin,
+  DesktopNetworkPolicyService,
+  DesktopNotificationsService,
+  DesktopProtocolPlugin,
+  DesktopSecretsService,
+  DesktopSettingsService,
+  DesktopTrayAndMenuService,
+  DesktopUpdatesService,
+  DesktopWindowService,
+  safeOpenExternal,
+} from "./cordis/index.js";
+import { deepLinkFromArgv, deepLinkRoute } from "./deep-link.js";
+import { cleanupTempPreviewDir } from "./file-open.js";
+import {
+  desktopInstallation,
+  machineStatePath,
+  MachineStateStore,
+  resolveDesktopExecutablePath,
+} from "./machine-state.js";
+import { buildElectronProxyPlan, matchesDesktopProxyAuth } from "./network-proxy.js";
+import {
+  resolveBuildInfoPath,
+  resolveBundledCodexBridgeBinPath,
+  resolveBundledFrpcPath,
+  resolveBundledOrchesBinPath,
+  resolveConfigPath,
+  resolveConnectorCliEntry,
+  resolveConnectorDataDir,
+  resolveConnectorEntry,
+  sanitizeCrossChannelEnv,
+} from "./paths.js";
+import { buildQuitDialogContent, QuitFlowController } from "./quit-flow.js";
+import { SettingsStore } from "./settings-store.js";
+import { loginShellEnv } from "./shell-env.js";
+import { SIDE_BROWSER_PARTITION } from "./side-browser-utils.js";
+import {
+  hasSilentLaunchArg,
+  HIDDEN_LAUNCH_ARG,
+  readOsLoginItemState,
+  shouldShowWindowOnSecondInstance,
+  shouldStartSilently,
+} from "./startup-launch.js";
+import {
+  createElectronAutoUpdaterAdapter,
+  type DesktopUpdateConfig,
+} from "./update-service.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function readBuildInfo(): { serverVersion: string; channel?: string } {
+  try {
+    const parsed = JSON.parse(readFileSync(resolveBuildInfoPath(app.getAppPath()), "utf8")) as {
+      serverVersion?: string;
+      channel?: string;
+    };
+    const channel =
+      typeof parsed.channel === "string" && parsed.channel.trim() ? parsed.channel.trim() : undefined;
+    if (typeof parsed.serverVersion === "string" && parsed.serverVersion.trim()) {
+      return { serverVersion: parsed.serverVersion.trim(), ...(channel ? { channel } : {}) };
+    }
+    if (channel) {
+      return { serverVersion: app.getVersion(), channel };
+    }
+  } catch {
+    // Fallback to app version when build-info.json is not present.
+  }
+  return { serverVersion: app.getVersion() };
+}
+
+const INITIAL_BUILD_INFO = readBuildInfo();
+// Packaged builds lock channel identity to the packaged bundle (`build-info.json` / default)
+// so an ambient `AA_CHANNEL=release` inherited from a Stable terminal never downgrades Alpha.
+const DESKTOP_CHANNEL = app.isPackaged
+  ? resolveDesktopChannel(process.argv, {}, INITIAL_BUILD_INFO.channel)
+  : resolveDesktopChannel(process.argv, process.env, INITIAL_BUILD_INFO.channel);
+const CHANNEL_PROFILE = getDesktopChannelProfile(DESKTOP_CHANNEL);
+const APP_NAME = CHANNEL_PROFILE.appName;
+const APP_USER_MODEL_ID = CHANNEL_PROFILE.appId;
+const ACTIVE_DEEP_LINK_SCHEME = CHANNEL_PROFILE.deepLinkScheme;
 
 protocol.registerSchemesAsPrivileged([
   {
     scheme: APP_SCHEME,
-    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true, codeCache: true },
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+      codeCache: true,
+    },
   },
 ]);
 
-let mainWindow: BrowserWindow | null = null;
-let tray: Tray | null = null;
-let quitting = false;
-let connectorStopped = false;
-let shellEnv: NodeJS.ProcessEnv = { ...process.env };
-let pendingRoute: string | null = deepLinkFromArgv(process.argv);
-let connector: ConnectorManager;
-let settings: SettingsStore;
-let secrets: SecureStore;
-
-function readConfig(): { defaultControlUrl: string } {
-  try {
-    const parsed = JSON.parse(readFileSync(configPath(), "utf8")) as { defaultControlUrl?: string };
-    return { defaultControlUrl: parsed.defaultControlUrl ?? "" };
-  } catch {
-    return { defaultControlUrl: "" };
-  }
-}
-
-function keychainCipher(): SecretCipher {
-  return {
-    isAvailable: async () => {
-      if (!(await safeStorage.isAsyncEncryptionAvailable())) return false;
-      // Linux without a keyring falls back to a hard-coded key: that is not a keychain.
-      if (process.platform === "linux" && safeStorage.getSelectedStorageBackend() === "basic_text") return false;
-      return true;
-    },
-    encrypt: (plain) => safeStorage.encryptStringAsync(plain),
-    decrypt: (encrypted) => safeStorage.decryptStringAsync(encrypted),
+function readConfig(): { defaultControlUrl: string; updates: DesktopUpdateConfig } {
+  const resolveDefaultControlUrl = (raw?: string): string => {
+    const trimmed = raw?.trim() ?? "";
+    if (
+      DESKTOP_CHANNEL === "alpha" &&
+      (!trimmed || trimmed === getDesktopChannelProfile("release").defaultControlUrl)
+    ) {
+      return CHANNEL_PROFILE.defaultControlUrl;
+    }
+    return trimmed;
   };
-}
-
-function appUrl(route = "/"): string {
-  return `${APP_ORIGIN}${route.startsWith("/") ? route : `/${route}`}`;
-}
-
-function isAppUrl(raw: string): boolean {
   try {
-    const url = new URL(raw);
-    return url.protocol === `${APP_SCHEME}:` && url.host === APP_HOST;
+    const parsed = JSON.parse(readFileSync(resolveConfigPath(app.getAppPath()), "utf8")) as {
+      defaultControlUrl?: string;
+      updates?: DesktopUpdateConfig;
+    };
+    const cfg = parsed.updates ?? {};
+    const feedUrl = process.env.AA_DESKTOP_UPDATE_FEED_URL?.trim() || cfg.feedUrl;
+    const prereleaseFeedUrl =
+      process.env.AA_DESKTOP_UPDATE_PRERELEASE_FEED_URL?.trim() || cfg.prereleaseFeedUrl;
+    return {
+      defaultControlUrl: resolveDefaultControlUrl(parsed.defaultControlUrl),
+      updates: {
+        ...cfg,
+        ...(feedUrl ? { feedUrl } : {}),
+        ...(prereleaseFeedUrl ? { prereleaseFeedUrl } : {}),
+      },
+    };
   } catch {
-    return false;
+    return {
+      defaultControlUrl: resolveDefaultControlUrl(""),
+      updates: {
+        ...(process.env.AA_DESKTOP_UPDATE_FEED_URL?.trim()
+          ? { feedUrl: process.env.AA_DESKTOP_UPDATE_FEED_URL.trim() }
+          : {}),
+        ...(process.env.AA_DESKTOP_UPDATE_PRERELEASE_FEED_URL?.trim()
+          ? { prereleaseFeedUrl: process.env.AA_DESKTOP_UPDATE_PRERELEASE_FEED_URL.trim() }
+          : {}),
+      },
+    };
   }
 }
 
-function resolveControlUrl(raw: string): string {
-  const value = raw.trim();
-  if (/^https?:\/\//u.test(value)) return value.replace(/\/+$/u, "");
-  return settings.get().controlUrl.replace(/\/+$/u, "");
-}
-
-// ── Window ──────────────────────────────────────────────────────────────────────────────────────────────────────
-
-function createWindow(): BrowserWindow {
-  const window = new BrowserWindow({
-    width: 1320,
-    height: 860,
-    minWidth: 900,
-    minHeight: 600,
-    title: APP_NAME,
-    show: false,
-    backgroundColor: "#000000",
-    ...(process.platform === "linux" ? { icon: iconPath() } : {}),
-    webPreferences: {
-      preload: path.join(__dirname, "..", "preload", "preload.js"),
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      spellcheck: false,
-    },
-  });
-  window.once("ready-to-show", () => window.show());
-  window.on("close", (event) => {
-    if (quitting) return;
-    // Keep the connector (and its running sessions) alive: closing only hides the window.
-    event.preventDefault();
-    window.hide();
-    if (process.platform === "darwin") app.dock?.hide();
-  });
-  window.on("closed", () => {
-    if (mainWindow === window) mainWindow = null;
-  });
-  window.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//u.test(url)) void shell.openExternal(url);
-    return { action: "deny" };
-  });
-  window.webContents.on("will-navigate", (event, url) => {
-    if (isAppUrl(url)) return;
-    event.preventDefault();
-    if (/^https?:\/\//u.test(url)) void shell.openExternal(url);
-  });
-  window.webContents.on("will-attach-webview", (event) => event.preventDefault());
-  void window.loadURL(appUrl(pendingRoute ?? "/"));
-  pendingRoute = null;
-  return window;
-}
-
-function showWindow(route?: string): void {
-  if (process.platform === "darwin") void app.dock?.show();
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    if (route) pendingRoute = route;
-    mainWindow = createWindow();
-    return;
-  }
-  if (route) void mainWindow.loadURL(appUrl(route));
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
-}
-
-// ── Tray & menu ─────────────────────────────────────────────────────────────────────────────────────────────────
-
-function connectorLabel(status: ConnectorStatus): string {
-  const state = status.connector.state;
-  const text: Record<string, string> = { running: "运行中", starting: "启动中", backoff: "等待重启", failed: "已停止（出错）", stopped: "已停止" };
-  return `本机 Connector：${text[state] ?? state}${status.registered ? "" : "（未注册）"}`;
-}
-
-async function refreshTray(status?: ConnectorStatus): Promise<void> {
-  if (!tray) return;
-  const s = status ?? (await connector.status());
-  const running = s.connector.state === "running" || s.connector.state === "starting" || s.connector.state === "backoff";
-  tray.setToolTip(`${APP_NAME} — ${connectorLabel(s)}`);
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: `打开 ${APP_NAME}`, click: () => showWindow() },
-      { type: "separator" },
-      { label: connectorLabel(s), enabled: false },
-      ...(s.localRouter ? [{ label: `本地 Router：${s.localRouter.url}`, enabled: false }] : []),
-      running
-        ? { label: "停止 Connector", click: () => void connector.stop() }
-        : { label: "启动 Connector", click: () => connector.start() },
-      { label: "打开日志目录", click: () => void shell.openPath(logDir()) },
-      { type: "separator" },
-      { label: `退出 ${APP_NAME}`, click: () => app.quit() },
-    ]),
-  );
-}
-
-function createTray(): void {
-  const image = nativeImage.createFromPath(iconPath()).resize({ width: 18, height: 18 });
-  tray = new Tray(image);
-  tray.on("click", () => {
-    if (process.platform !== "darwin") showWindow();
-  });
-  void refreshTray();
-}
-
-function createMenu(): void {
-  const isMac = process.platform === "darwin";
-  const template: MenuItemConstructorOptions[] = [
-    ...(isMac
-      ? [
-          {
-            label: APP_NAME,
-            submenu: [
-              { role: "about" },
-              { type: "separator" },
-              { label: "设置…", accelerator: "Cmd+,", click: () => showWindow("/settings") },
-              { type: "separator" },
-              { role: "hide" },
-              { role: "hideOthers" },
-              { role: "unhide" },
-              { type: "separator" },
-              { label: `退出 ${APP_NAME}`, accelerator: "Cmd+Q", click: () => app.quit() },
-            ],
-          } satisfies MenuItemConstructorOptions,
-        ]
-      : []),
-    {
-      label: "文件",
-      submenu: [
-        { label: "关闭窗口", accelerator: "CmdOrCtrl+W", click: () => mainWindow?.close() },
-        ...(isMac ? [] : [{ type: "separator" as const }, { label: "退出", click: () => app.quit() }]),
-      ],
-    },
-    { role: "editMenu" },
-    {
-      label: "视图",
-      submenu: [
-        { role: "reload" },
-        { role: "forceReload" },
-        ...(app.isPackaged ? [] : [{ role: "toggleDevTools" as const }]),
-        { type: "separator" },
-        { role: "resetZoom" },
-        { role: "zoomIn" },
-        { role: "zoomOut" },
-        { type: "separator" },
-        { role: "togglefullscreen" },
-      ],
-    },
-    { role: "windowMenu" },
-    {
-      label: "帮助",
-      submenu: [
-        { label: "打开日志目录", click: () => void shell.openPath(logDir()) },
-        { label: "打开 Connector 数据目录", click: () => void shell.openPath(connectorDataDir()) },
-      ],
-    },
+function serviceProxySessions(): Electron.Session[] {
+  return [
+    session.defaultSession,
+    session.fromPartition("electron-updater"),
+    session.fromPartition(SIDE_BROWSER_PARTITION, { cache: true }),
   ];
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-// ── Protocol, network, IPC ──────────────────────────────────────────────────────────────────────────────────────
-
-function installProtocol(): void {
-  const root = webRoot();
-  protocol.handle(APP_SCHEME, async (request) => {
-    const url = new URL(request.url);
-    if (url.host !== APP_HOST) return new Response("Not found", { status: 404 });
-    let target: string | null;
-    try {
-      target = controlProxyTarget(url, settings.get().controlUrl);
-    } catch (error) {
-      return new Response(JSON.stringify({ code: "bad_proxy", detail: (error as Error).message }), {
-        status: 400,
-        headers: { "content-type": "application/json" },
-      });
-    }
-    if (target) return proxyRequest(request, target, (input, init) => net.fetch(input, init as RequestInit));
-    if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
-    return serveStatic(root, url.pathname);
-  });
-
-  // MeshCall Routers refuse cross-origin WebSocket upgrades from origins they don't list; a native client sends
-  // no Origin, and neither does this app (its renderer only ever runs the bundled workbench).
-  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ["ws://*/*", "wss://*/*"] }, (details, callback) => {
-    const headers = { ...details.requestHeaders };
-    for (const key of Object.keys(headers)) if (key.toLowerCase() === "origin") delete headers[key];
-    callback({ requestHeaders: headers });
-  });
-
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(permission === "clipboard-sanitized-write" || permission === "notifications" || permission === "fullscreen");
-  });
+async function recordDesktopInstallation(): Promise<void> {
+  try {
+    const store = new MachineStateStore(
+      machineStatePath(undefined, CHANNEL_PROFILE.dotDirName),
+      (message) => {
+        console.warn(`[desktop-v3] ${message}`);
+      },
+    );
+    await store.recordInstallation(
+      desktopInstallation({
+        executablePath: resolveDesktopExecutablePath({
+          platform: process.platform,
+          packaged: app.isPackaged,
+          execPath: process.execPath,
+        }),
+        appPath: app.getAppPath(),
+        packaged: app.isPackaged,
+        platform: process.platform,
+        appId: APP_USER_MODEL_ID,
+        scheme: ACTIVE_DEEP_LINK_SCHEME,
+        version: app.getVersion(),
+        silentLaunchArgs: [HIDDEN_LAUNCH_ARG],
+        dataDir: resolveConnectorDataDir(process.env, DESKTOP_CHANNEL),
+      }),
+    );
+  } catch (error) {
+    console.error(
+      `[desktop-v3] Could not record Desktop installation: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
-function trusted(event: IpcMainInvokeEvent): boolean {
-  const frameUrl = event.senderFrame?.url ?? "";
-  return isAppUrl(frameUrl);
-}
-
-function handle<T>(channel: string, fn: (...args: unknown[]) => T | Promise<T>): void {
-  ipcMain.handle(channel, async (event, ...args) => {
-    if (!trusted(event)) throw new Error("untrusted sender");
-    return fn(...args);
-  });
-}
-
-function installIpc(): void {
-  handle(IPC.secureAvailable, () => secrets.available());
-  handle(IPC.secureGet, (key) => secrets.get(key as string));
-  handle(IPC.secureSet, (key, value) => secrets.set(key as string, value as string));
-  handle(IPC.secureDelete, (key) => secrets.delete(key as string));
-
-  handle(IPC.connectorStatus, () => connector.status());
-  handle(IPC.connectorStart, async () => {
-    connector.start();
-    return connector.status();
-  });
-  handle(IPC.connectorStop, async () => {
-    await connector.stop();
-    return connector.status();
-  });
-  handle(IPC.connectorRegister, (input) => connector.register(input as RegisterInput));
-  handle(IPC.connectorPair, (input) => connector.pair((input ?? {}) as { label?: string; ttlSeconds?: number }));
-  handle(IPC.connectorLogs, (lines) => connector.logs(typeof lines === "number" ? lines : 200));
-
-  handle(IPC.settingsGet, () => settings.get());
-  handle(IPC.settingsSetControlUrl, (url) => settings.update({ controlUrl: String(url ?? "") }));
-  handle(IPC.openExternal, async (url) => {
-    const value = String(url ?? "");
-    if (!/^https?:\/\//u.test(value)) throw new Error("only http(s) links can be opened");
-    await shell.openExternal(value);
-  });
-
-  connector.on("status", (status: ConnectorStatus) => {
-    void refreshTray(status);
-    for (const window of BrowserWindow.getAllWindows()) {
-      if (!window.isDestroyed()) window.webContents.send(IPC.connectorStatusEvent, status);
-    }
-  });
-}
-
-// ── Lifecycle ───────────────────────────────────────────────────────────────────────────────────────────────────
-
-function openDeepLink(raw: string): void {
-  const route = deepLinkRoute(raw);
-  if (route) showWindow(route);
+// Configure channel-specific appName and userData BEFORE requestSingleInstanceLock() so
+// Stable and Alpha (including `yarn dev` vs `yarn dev --alpha`) own separate SingletonLocks.
+app.setName(APP_NAME);
+const devUserDataOverride = !app.isPackaged ? process.env.AA_DESKTOP_USER_DATA_DIR?.trim() : "";
+if (devUserDataOverride) {
+  app.setPath("userData", path.resolve(devUserDataOverride));
+} else if (!app.isPackaged || DESKTOP_CHANNEL === "alpha") {
+  app.setPath("userData", path.join(app.getPath("appData"), APP_NAME));
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.setName(APP_NAME);
+  const earlyDeepLinks: string[] = [];
+  const initialDeepLink = deepLinkFromArgv(process.argv, ACTIVE_DEEP_LINK_SCHEME);
+  if (initialDeepLink) earlyDeepLinks.push(initialDeepLink);
+
+  const rootCtx = new Context();
+  let quitting = false;
+  let shellEnv: NodeJS.ProcessEnv = { ...process.env };
+
+  if (
+    process.platform === "darwin" &&
+    hasSilentLaunchArg(process.argv) &&
+    deepLinkFromArgv(process.argv, ACTIVE_DEEP_LINK_SCHEME) === null
+  ) {
+    // Prevent macOS Dock bounce when spawned explicitly with --hidden / --silent / --background.
+    app.setActivationPolicy?.("accessory");
+  }
+  if (process.platform === "win32") {
+    app.setAppUserModelId(APP_USER_MODEL_ID);
+  }
   if (process.defaultApp && process.argv[1]) {
-    app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME, process.execPath, [path.resolve(process.argv[1])]);
+    const protocolArgs = [path.resolve(process.argv[1])];
+    if (DESKTOP_CHANNEL === "alpha") protocolArgs.push("--alpha");
+    app.setAsDefaultProtocolClient(ACTIVE_DEEP_LINK_SCHEME, process.execPath, protocolArgs);
   } else {
-    app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME);
+    app.setAsDefaultProtocolClient(ACTIVE_DEEP_LINK_SCHEME);
   }
 
+  const quitFlow = new QuitFlowController({
+    platform: process.platform,
+    isInstallingUpdate: () => rootCtx.get("updates")?.service.getState().status === "installing",
+    confirmQuit: async () => {
+      const settingsSvc = rootCtx.get("desktopSettings");
+      const tr = settingsSvc?.tr ?? ((zh: string) => zh);
+      const ownership = rootCtx.get("connector")?.supervisor.getState().ownership ?? "stopped";
+      const options = buildQuitDialogContent(tr, ownership, APP_NAME);
+      const mainWindow = rootCtx.get("desktopWindow")?.mainWindow;
+      // A hidden window must not own a tray-triggered confirmation dialog.
+      const result =
+        mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()
+          ? await dialog.showMessageBox(mainWindow, options)
+          : await dialog.showMessageBox(options);
+      return result.response === 1;
+    },
+    performShutdown: async () => {
+      quitting = true;
+      // Cordis reverse-order disposal automatically tears down ipcPlugin, protocolPlugin,
+      // trayMenu (destroyTray), notifications (clearActive), desktopSecrets (noticeGate.cancel),
+      // updates, connector, desktopWindow (destroyForQuit), networkPolicy, settings, and bus.
+      await rootCtx.fiber.dispose().catch(() => undefined);
+      cleanupTempPreviewDir();
+    },
+    quitApp: () => app.quit(),
+  });
+
   app.on("second-instance", (_event, argv) => {
-    const route = deepLinkFromArgv(argv);
-    showWindow(route ?? undefined);
+    const route = deepLinkFromArgv(argv, ACTIVE_DEEP_LINK_SCHEME);
+    if (shouldShowWindowOnSecondInstance(argv, route)) {
+      rootCtx.get("desktopWindow")?.showWindow(route ?? undefined);
+    }
   });
   app.on("open-url", (event, url) => {
     event.preventDefault();
-    if (app.isReady()) openDeepLink(url);
-    else pendingRoute = deepLinkRoute(url) ?? pendingRoute;
+    const windowSvc = rootCtx.get("desktopWindow");
+    if (app.isReady() && windowSvc) {
+      windowSvc.openDeepLink(url);
+    } else {
+      const route = deepLinkRoute(url, ACTIVE_DEEP_LINK_SCHEME);
+      if (route) earlyDeepLinks.push(route);
+    }
   });
 
   app.whenReady().then(async () => {
+    void recordDesktopInstallation();
     const config = readConfig();
-    settings = new SettingsStore(path.join(app.getPath("userData"), "desktop-settings.json"), {
-      controlUrl: process.env.AA_DESKTOP_CONTROL_URL || config.defaultControlUrl,
+    const settingsStore = new SettingsStore(
+      path.join(app.getPath("userData"), "desktop-settings.json"),
+      {
+        controlUrl: process.env.AA_DESKTOP_CONTROL_URL || config.defaultControlUrl,
+        theme: "dark",
+        locale: "zh-CN",
+        openAtLogin: false,
+        silentLaunch: true,
+        sidebarTranslucency: true,
+        sidebarTranslucencyLevel: 20,
+        sidebarTranslucencyMaterial: "mica",
+        serviceProxyMode: "system",
+        serviceProxyUrl: null,
+        serviceProxyNoProxy: null,
+      },
+    );
+
+    // Stage 1: Core bus, settings, network policy, and window shell (fast path for immediate splash).
+    await rootCtx.use(DesktopBusService);
+    rootCtx.get("desktopBus")?.on("connector:quit_requested", () => {
+      void quitFlow.requestQuit({ confirm: false });
     });
-    secrets = new SecureStore(path.join(app.getPath("userData"), "secure-store.json"), keychainCipher());
-    connector = new ConnectorManager({
-      entry: connectorEntry(),
+    await rootCtx.use(DesktopSettingsService, {
+      store: settingsStore,
+      builtInDefaultControlUrl: config.defaultControlUrl,
+    });
+    await rootCtx.use(DesktopNetworkPolicyService);
+    await rootCtx.use(DesktopWindowService, {
+      appName: APP_NAME,
+      channel: DESKTOP_CHANNEL,
+      deepLinkScheme: ACTIVE_DEEP_LINK_SCHEME,
+      preloadPath: path.join(__dirname, "..", "preload", "preload.cjs"),
+      initialPendingDeepLinks: earlyDeepLinks.splice(0, earlyDeepLinks.length),
+      isQuitting: () => quitting || quitFlow.isQuitting,
+      onCancelKeychainNotice: () => {
+        rootCtx.get("desktopSecrets")?.noticeGate.cancel();
+      },
+    });
+
+    const settingsSvc = rootCtx.get("desktopSettings")!;
+    const networkPolicy = rootCtx.get("networkPolicy")!;
+    const windowSvc = rootCtx.get("desktopWindow")!;
+
+    const initialOsLogin = readOsLoginItemState(app, {
+      platform: process.platform,
+      isPackaged: app.isPackaged,
       execPath: process.execPath,
-      dataDir: connectorDataDir(),
-      logDir: logDir(),
-      env: () => shellEnv,
-      resolveControlUrl,
-      ...(process.env.AA_DESKTOP_LOCAL_ROUTER_PORT ? { localRouterPort: Number(process.env.AA_DESKTOP_LOCAL_ROUTER_PORT) } : {}),
-      ...(process.env.AA_CONNECTOR_PRESETS ? { presetsFile: process.env.AA_CONNECTOR_PRESETS } : {}),
+    });
+    const startSilently = shouldStartSilently({
+      argv: process.argv,
+      deepLink: windowSvc.peekPendingDeepLink(),
+      wasOpenedAtLogin: initialOsLogin.wasOpenedAtLogin,
+      silentLaunch: settingsSvc.get().silentLaunch !== false,
+    });
+    if (startSilently && process.platform === "darwin") {
+      app.setActivationPolicy?.("accessory");
+      app.dock?.hide();
+    }
+    windowSvc.applyTheme(settingsSvc.get().theme);
+
+    // For interactive launches, present the main window immediately at its remembered bounds with
+    // the lightweight Wordmark Splash before slow startup work (`loginShellEnv`, proxy, auto-updater).
+    if (!startSilently) {
+      windowSvc.showInitialSplashWindow();
+    }
+
+    await networkPolicy.applyServiceProxy(serviceProxySessions(), settingsSvc.get()).catch(() => undefined);
+    app.on("login", (event, _webContents, _details, authInfo, callback) => {
+      const matched = matchesDesktopProxyAuth(networkPolicy.activeProxyAuth, authInfo);
+      if (!matched) return;
+      event.preventDefault();
+      callback(matched.username, matched.password);
     });
 
-    installProtocol();
-    installIpc();
-    createMenu();
-    createTray();
-    mainWindow = createWindow();
+    // Stage 2: Keychain secrets & login shell environment.
+    await rootCtx.use(DesktopSecretsService, { appName: APP_NAME });
+    shellEnv = await loginShellEnv().catch(() => {
+      const env = { ...process.env };
+      delete env.ELECTRON_RUN_AS_NODE;
+      return env;
+    });
+    if (quitting) return;
 
-    shellEnv = await loginShellEnv();
-    if (process.env.AA_DESKTOP_NO_CONNECTOR !== "1") connector.start();
+    const bundledFrpc = resolveBundledFrpcPath({
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+      appRoot: app.getAppPath(),
+    });
+    if (bundledFrpc && !app.isPackaged && process.platform !== "win32") {
+      try {
+        if ((statSync(bundledFrpc).mode & 0o111) === 0) chmodSync(bundledFrpc, 0o755);
+      } catch {
+        // Ignore permission errors on read-only paths; packaged builds already ship with 0755.
+      }
+    }
+
+    // Stage 3: ConnectorSupervisor service (Cordis Fibers + meshcall/cordis LocalAdmin).
+    await rootCtx.use(DesktopConnectorService, {
+      entry: resolveConnectorEntry({
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        appRoot: app.getAppPath(),
+      }),
+      execPath: process.execPath,
+      dataDir: resolveConnectorDataDir(process.env, DESKTOP_CHANNEL),
+      ...(DESKTOP_CHANNEL === "alpha" ? { extraServeArgs: ["--alpha"] } : {}),
+      env: () => {
+        const safeShellEnv = sanitizeCrossChannelEnv(shellEnv, DESKTOP_CHANNEL);
+        const cliEntry = resolveConnectorCliEntry({
+          isPackaged: app.isPackaged,
+          resourcesPath: process.resourcesPath,
+          appRoot: app.getAppPath(),
+        });
+        const bundledOrches = resolveBundledOrchesBinPath({
+          isPackaged: app.isPackaged,
+          resourcesPath: process.resourcesPath,
+          appRoot: app.getAppPath(),
+          env: safeShellEnv,
+        });
+        const bundledCodexBridge = resolveBundledCodexBridgeBinPath({
+          isPackaged: app.isPackaged,
+          resourcesPath: process.resourcesPath,
+          appRoot: app.getAppPath(),
+          env: safeShellEnv,
+        });
+        return {
+          ...safeShellEnv,
+          AA_CHANNEL: DESKTOP_CHANNEL,
+          ...(DESKTOP_CHANNEL === "alpha" && !safeShellEnv.AA_LOCAL_MCP_PORT?.trim()
+            ? { AA_LOCAL_MCP_PORT: String(CHANNEL_PROFILE.defaultLocalMcpPort) }
+            : {}),
+          ...(bundledFrpc && !safeShellEnv.AA_FRPC_BIN?.trim() ? { AA_FRPC_BIN: bundledFrpc } : {}),
+          ...(bundledOrches && !safeShellEnv.AA_ORCHES_BIN?.trim()
+            ? { AA_ORCHES_BIN: bundledOrches }
+            : {}),
+          ...(bundledCodexBridge && !safeShellEnv.AA_CODEX_BRIDGE_BIN?.trim()
+            ? { AA_CODEX_BRIDGE_BIN: bundledCodexBridge }
+            : {}),
+          ...(!safeShellEnv.AA_CONNECTOR_CLI_ENTRY?.trim()
+            ? { AA_CONNECTOR_CLI_ENTRY: cliEntry }
+            : {}),
+          ...(!safeShellEnv.AA_CONNECTOR_EXEC_PATH?.trim()
+            ? { AA_CONNECTOR_EXEC_PATH: process.execPath }
+            : {}),
+          AA_CONNECTOR_USE_ELECTRON_NODE: "1",
+        };
+      },
+      openExternal: (url) => safeOpenExternal(url),
+      getDefaultServerUrl: () =>
+        networkPolicy.effectiveControlUrl(
+          rootCtx.get("connector")?.supervisor.getState().status?.server_url,
+        ),
+      getServiceProxy: () => {
+        const cur = settingsSvc.get();
+        const plan = buildElectronProxyPlan(cur, { strict: false });
+        return { mode: plan.mode, url: plan.url, no_proxy: plan.noProxy };
+      },
+    });
+
+    // Stage 4: Auto-updater service.
+    const autoUpdaterAdapter = app.isPackaged
+      ? await createElectronAutoUpdaterAdapter().catch(() => null)
+      : null;
+    if (quitting) return;
+
+    const currentSettings = settingsSvc.get();
+    await rootCtx.use(DesktopUpdatesService, {
+      directory: path.join(app.getPath("userData"), "updates"),
+      currentVersion: app.getVersion(),
+      channel: DESKTOP_CHANNEL,
+      serverVersion: INITIAL_BUILD_INFO.serverVersion,
+      defaultControlUrl: config.defaultControlUrl,
+      platform: process.platform,
+      arch: process.arch,
+      isPackaged: app.isPackaged,
+      config: config.updates,
+      initialAutoDownload: currentSettings.updateAutoDownload,
+      initialAllowPrerelease: currentSettings.updateAllowPrerelease,
+      initialTrustedUpdateOrigins: currentSettings.trustedUpdateOrigins,
+      onPersistPreferences: (prefs) => {
+        settingsSvc.store.update({
+          updateAutoDownload: prefs.autoDownload,
+          updateAllowPrerelease: prefs.allowPrerelease,
+        });
+      },
+      onPersistTrustedUpdateOrigins: (origins) => {
+        settingsSvc.store.update({
+          trustedUpdateOrigins: origins,
+        });
+      },
+      fetcher: (input, init) => net.fetch(String(input), init),
+      openInstaller: async (filePath) => {
+        if (process.platform === "linux") await fsPromises.chmod(filePath, 0o700);
+        const err = await shell.openPath(filePath);
+        if (err) throw new Error(err);
+      },
+      beforeQuitAndInstall: async () => {
+        quitting = true;
+        rootCtx.get("desktopSecrets")?.noticeGate.cancel();
+        windowSvc.prepareForUpdateInstall();
+        rootCtx.get("trayMenu")?.destroyTray();
+        await rootCtx.get("connector")?.stopForQuitOnce();
+      },
+      onQuitAndInstallFailed: async () => {
+        if (quitFlow.isQuitting) return;
+        quitting = false;
+        rootCtx.get("trayMenu")?.ensureTray();
+        if (!quitting && !quitFlow.isQuitting) {
+          await rootCtx.get("connector")?.resumeAfterFailedQuitInstall();
+        }
+      },
+      autoUpdater: autoUpdaterAdapter,
+    });
+
+    // Stage 5: Shell plugins (notifications, protocol, tray/menu, IPC).
+    await rootCtx.use(DesktopNotificationsService, {
+      appName: APP_NAME,
+      requestQuitWithoutConfirm: () => quitFlow.requestQuit({ confirm: false }),
+    });
+    await rootCtx.use(DesktopProtocolPlugin, { appName: APP_NAME });
+    await rootCtx.use(DesktopTrayAndMenuService, {
+      appName: APP_NAME,
+      channel: DESKTOP_CHANNEL,
+      requestQuit: (opts) => quitFlow.requestQuit(opts),
+    });
+    await rootCtx.use(DesktopIpcPlugin, {
+      channel: DESKTOP_CHANNEL,
+      channelProfile: CHANNEL_PROFILE,
+      getShellEnv: () => shellEnv,
+      serviceProxySessions,
+    });
+
+    // Stage 6: Power monitor hooks & finish interactive cold-start launch.
+    powerMonitor.on("shutdown", () => {
+      void quitFlow.handleSystemShutdown();
+    });
+    powerMonitor.on("resume", () => {
+      rootCtx.get("desktopBus")?.emit("system:resume");
+    });
+
+    windowSvc.finishColdStartLaunch(startSilently);
+    void rootCtx.get("connector")!.supervisor.start();
+    rootCtx.get("updates")!.service.startBackgroundSchedule();
   });
 
-  app.on("activate", () => showWindow());
-  // Closing every window keeps the app (and the connector) running in the tray.
-  app.on("window-all-closed", () => undefined);
-
+  app.on("activate", () => {
+    rootCtx.get("desktopWindow")?.showWindow();
+  });
+  app.on("window-all-closed", () => {
+    // Stay resident in tray while Connector stays running.
+  });
   app.on("before-quit", (event) => {
-    quitting = true;
-    if (connectorStopped || !connector) return;
+    if (quitFlow.shouldAllowImmediateQuit()) return;
     event.preventDefault();
-    void connector
-      .stop()
-      .catch(() => undefined)
-      .finally(() => {
-        connectorStopped = true;
-        app.quit();
-      });
+    void quitFlow.handleBeforeQuit();
   });
 }

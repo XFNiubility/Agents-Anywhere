@@ -13,20 +13,35 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from loguru import logger
 
-from aa_control.core.config import ApnsConfig
+from aa_control.core.config import APNS_HOSTS, ApnsConfig
 from aa_control.infra.push.base import (
     PushDeliveryEnvelope,
     PushPermanentError,
     PushRetryableError,
     PushTokenInvalidError,
 )
-from aa_control.infra.push.payload import build_apns_payload, build_notice
+from aa_control.infra.push.payload import (
+    build_apns_live_activity_payload,
+    build_apns_payload,
+    build_notice,
+)
 
 # Apple rejects provider tokens older than 60 minutes and throttles refreshes more
 # frequent than every 20 minutes; refresh well inside that window.
 APNS_JWT_REFRESH_SECONDS = 50 * 60
 
-TOKEN_INVALID_REASONS = frozenset({"BadDeviceToken", "Unregistered"})
+# Per-token permanent failures that should prune the stale client / Live Activity token from storage
+# (including ``DeviceTokenNotForTopic`` when an older bundle ID token is pushed to a new topic).
+# Server-level misconfigurations such as ``TopicDisallowed`` intentionally remain ``PushPermanentError``
+# so a deployment config mistake never wipes valid user tokens.
+TOKEN_INVALID_REASONS = frozenset(
+    {
+        "BadDeviceToken",
+        "DeviceTokenNotForTopic",
+        "MissingDeviceToken",
+        "Unregistered",
+    }
+)
 PROVIDER_TOKEN_EXPIRED_REASONS = frozenset({"ExpiredProviderToken"})
 PROVIDER_TOKEN_INVALID_REASONS = frozenset({"InvalidProviderToken", "MissingProviderToken"})
 
@@ -130,7 +145,34 @@ class ApnsSender:
             await self._http.aclose()
 
     def build_request(self, envelope: PushDeliveryEnvelope) -> tuple[str, dict[str, str], dict[str, Any]]:
+        if envelope.platform == "ios_live_activity":
+            now = self._clock()
+            la = envelope.live_activity or {}
+            env_override = la.get("apns_environment")
+            host = APNS_HOSTS.get(env_override, self._cfg.host) if isinstance(env_override, str) else self._cfg.host
+            payload = build_apns_live_activity_payload(envelope, now_unix=now)
+            aps = payload.get("aps", {})
+            apns_event = str(aps.get("event") or "update")
+            has_alert = isinstance(aps.get("alert"), dict) and bool(aps["alert"])
+            is_silent_background_update = (
+                apns_event == "update"
+                and not has_alert
+                and envelope.event_type in ("started", "progress")
+            )
+            headers = {
+                "authorization": f"bearer {self._provider_token.get()}",
+                "apns-topic": f"{self._cfg.bundle_id}.push-type.liveactivity",
+                "apns-push-type": "liveactivity",
+                "apns-priority": "5" if is_silent_background_update else "10",
+                "apns-expiration": str(int(now) + 3600),
+                "apns-id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"aa-push-la:{envelope.job_id}")),
+            }
+            url = f"{host}/3/device/{envelope.push_token}"
+            return url, headers, payload
+
         notice = build_notice(envelope)
+        env_override = envelope.apns_environment
+        host = APNS_HOSTS.get(env_override, self._cfg.host) if isinstance(env_override, str) else self._cfg.host
         headers = {
             "authorization": f"bearer {self._provider_token.get()}",
             "apns-topic": self._cfg.bundle_id,
@@ -142,7 +184,7 @@ class ApnsSender:
         }
         if notice.collapse_key is not None:
             headers["apns-collapse-id"] = notice.collapse_key
-        url = f"{self._cfg.host}/3/device/{envelope.push_token}"
+        url = f"{host}/3/device/{envelope.push_token}"
         return url, headers, build_apns_payload(notice)
 
     async def send(self, envelope: PushDeliveryEnvelope) -> None:

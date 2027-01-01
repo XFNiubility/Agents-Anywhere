@@ -1,100 +1,62 @@
 # Agents Anywhere — Agent 工作指南
 
-本文件写给在本仓库中工作的编码 Agent（Codex、Claude Code 等）。面向人的说明见 [docs/README.md](docs/README.md)；本文件只保留 Agent 做出正确修改所需的内容。
+## 先看自己负责什么
 
-## 项目是什么
+按用户的指派和已有分工接手。没指定角色时，看这次任务要你做什么。同一个 Agent 在不同会话里可以承担不同角色。
 
-Agents Anywhere 是一个跨设备的 Agent 工作台。工作设备上的 **Connector** 连接并运行 Codex、Claude Code、DSH 等 Runtime；**Server** 负责账号、会话、Timeline 和转发；**Desktop / Web / Android / iOS** 客户端通过 Server 查看会话、回复审批、管理文件与终端。当前产品版本为 2.x，API namespace 为 `/api/v2`。
+- **架构与监督**（如「aa 架构/监督」）负责判断方向和把关。亲自核对事实，用大白话说清影响和建议，区分已证实的结论与推测。有不同意见就直说。实现代码交给开发者，讲清目标和验收条件，交稿后自己先验一遍，有需要再请人交叉评审。
+- **开发实现**（如「aa 全站」）负责把问题解决到位。修 Bug 尽量先复现，改完回到原来的场景验证。交稿时说清实际效果，没验证过的地方也说明白。
+- **交叉评审**（如「aa 交叉评审」）负责独立找问题。从原始需求和真实使用场景出发，别只看别人点名的地方。指出什么情况下会出错、影响谁、哪些问题必须在合入前解决。默认只评审，不代改。
 
-## 目录地图
+决定做什么时，先让用户知道你的打算和理由。方向已定就主动做完，不用逐步请示或套固定的汇报格式。用户说「先看看」「先出图」时，先给判断或预览，别直接改实现。
 
-| 目录 | 内容 | 技术栈 |
+## 找到负责这件事的模块
+
+Agents Anywhere 是跨设备的 Agent 工作台。Connector 在工作设备上运行编码 Agent，Server 管理账号、授权和云端协作，客户端通过云端或本地直连访问工作设备。[项目文档](docs/README.md)介绍产品和架构。
+
+**日常开发、修复、测试都在 `alpha/` 内完成。** 先读 [Alpha 通道规则](alpha/AGENTS.md)，再按任务读下表中涉及的端。跨端改动和评审同样适用。根目录共享脚本、仓库文档和发版元数据在原处维护。只有用户明确要求 Stable 热修时才直接改正式端。
+
+| 任务 | 开发入口 | 分支缩写 |
 | --- | --- | --- |
-| `server/` | API、实时通道、存储；分层规则见 [Server 架构](docs/server-architecture.md) | Python 3.12、FastAPI、PostgreSQL、Redis、Alembic、uv |
-| `connector/` | 工作设备侧进程，连接 Server 并驱动 Runtime | Python、uv |
-| `web-next/` | Web 客户端（另有自己的 [AGENTS.md](web-next/AGENTS.md)） | Next.js、TypeScript、Yarn |
-| `desktop-workbench/` | **当前**桌面客户端，内含受管理的本机 Connector | Electron、TypeScript、Yarn |
-| `desktop-v3/` | v3 桌面客户端：从安装包加载 `web-v3` 静态导出，并管理本机的 `connector-v3` 与本地 `meshcall-router`，见 [README](desktop-v3/README.md) | Electron、TypeScript、Yarn |
-| `android/` | Android 客户端，见 `android/ARCHITECTURE.md` | Kotlin、Gradle、JDK 17 |
-| `ios/` | iOS / iPadOS 客户端，见 `ios/ARCHITECTURE.md` | Swift、Xcode |
-| `dsh-bridge-next/` | **当前** DSH 插件（npm 包，也随 DSH Desktop 分发） | TypeScript、Yarn |
-| `contracts/` | 跨端契约与 fixtures，按 `<name>/<version>/` 组织 | JSON Schema / 文档 |
-| `docker/` | 自托管部署与本地数据库 compose | Docker Compose |
-| `docs/` | 使用、开发、API、Runtime 协议、发布说明 | — |
+| Agent 插件、进程、会话、文件、本地直连 | [Connector](alpha/connector-alpha/AGENTS.md) | `conn` |
+| 账号、设备授权、分享、群组、云盘、推送 | [Server](alpha/server-alpha/AGENTS.md) | `be` |
+| 浏览器、桌面工作台、移动端嵌入页 | [Web](alpha/web-alpha/AGENTS.md) | `fe` |
+| Electron 宿主、本机 Connector、系统集成、更新 | [Desktop](alpha/desktop-alpha/AGENTS.md) | `dsk` |
+| 原生应用、移动端业务与系统桥接 | [iOS](alpha/ios-alpha/AGENTS.md) · [Android](alpha/android-alpha/AGENTS.md) | `ios` · `apk` |
+| Orches 命令、内置 Skill | [Connector 的 TypeScript CLI](alpha/connector-alpha/src/cli/orches-cli.ts) · [Skill 源文](alpha/skills/agents-anywhere/SKILL.md) · [同步与校验](alpha/AGENTS.md#orches-skill) | `cli` |
 
-不在当前主线上开发的目录：
+- Codex 桥接在 `alpha/codex-bridge-alpha/`，共享契约在 `alpha/contracts/`。根目录 `orches-cli/` 是 Stable 的 Go 实现。HarmonyOS 尚无 Alpha 目录，涉及该端先确认范围并读 [HarmonyOS 指南](harmony-v3/README.md)。
+- AAP 与官方适配器在 [AAP 上游](https://github.com/anywhere-labs/anywhere-agent-protocol) 维护，DeepSeek Harness 桥接在 [独立仓库](https://github.com/anywhere-labs/dsh-agent-bridge) 维护。需要跨仓改动先说明原因和范围。
+- 方案、交接和归档文档只作参考，以当前通道的源码、契约和测试为准。不要从历史目录引入代码。
 
-- `desktop-next/`、`dsh-bridge/`：已分别被 `desktop-workbench/`、`dsh-bridge-next/` 取代，除非任务明确要求，否则不要修改。
-- `_deprecated/`、`_reference/`，以及各子项目内同名目录：历史代码或参考实现，不参与构建，不要从中导入。
-- `docs/` 中名字带 proposal、plan、target、gap 的文档，以及 `docs/migrations/`：描述设计或某个时间点的状态，使用前要和源码、契约核对。
+## 改动前想清楚谁会受影响
 
-## 开发与验证
+- **职责边界。** 沿用现有模块和生命周期。能在本次范围内理顺职责就顺手改善。大文件提示供参考，不为达到行数目标扩大修复范围。大规模重构单独讨论。保留已有架构测试和依赖方向约束，扫描类测试要断言确实检查到了目标。
+- **能力与体验。** 按 Agent 声明的能力决定入口和行为。涉及设置、审批、通知、连接等跨端行为时，逐端确认影响，复用已有交互。移动嵌入页专用样式不得影响通用 Web 组件。涉及输入法、滚动和安全区时同时读 Web 与 Android 的验证要求。
+- **契约优先。** 修改服务或客户端前读下方 MeshCall 指引。先改服务定义或共享契约，再生成并提交服务快照、受影响端的客户端和测试向量。不要手改生成物。按各端指南运行相关检查，跨端契约有变时跑全端兼容测试。
+- **数据安全。** 密钥、令牌、签名材料不得进日志或仓库。Server 安全配置错误要拒绝启动或请求，不能静默放行。测试会清表和清空 Redis，外部测试资源只能用专门的一次性环境，禁止指向开发或生产数据。
 
-完整说明见[开发指南](docs/development.md)，要点如下：
+### v3 新旧版本必须能混用
 
-- 仓库根目录**没有**统一的构建命令，每个子项目单独安装依赖、单独检查。
-- **不提交 lockfile**（`yarn.lock`、`uv.lock`、`package-lock.json` 等已被 `.gitignore` 忽略），不要把它们加回来。
-- 只运行和修改有关的 headless 检查：
-  - Server：`cd server && uv run ruff check . --exclude .venv && uv run pytest -q`（需要 `AGENT_SERVER_TEST_DB_URL`；`tests/test_connector_pipeline.py` 会导入 Connector 包，先执行一次 `uv pip install --python .venv/bin/python ../connector`）
-  - Connector：`cd connector && uv run ruff check connector tests && uv run pytest -q`
-  - Web：`cd web-next && yarn test && yarn typecheck && yarn protocol:check`
-  - Desktop：`cd desktop-workbench && yarn test:main && yarn renderer:typecheck`
-  - Desktop v3：`cd desktop-v3 && corepack yarn typecheck && corepack yarn test`（改了 `web-v3` 的路由或服务端功能时，再跑一次 `cd web-v3 && AA_DESKTOP_EXPORT=1 corepack yarn build`，确认 Desktop 用的静态导出还能构建）
-  - DSH 插件：`cd dsh-bridge-next && corepack yarn check`（集成测试会在进程内拉起 Connector 探针和 Server，同样需要 `AGENT_SERVER_TEST_DB_URL`）
-- 本地联调用 `./local-up.sh`（Server + Web，可加 `--with-connector`）或 `./desktop-local-up.sh`。**不要**使用 `--reset-data`，除非用户明确要求，因为它会删除本地数据库。
-- Server 测试需要 PostgreSQL：通过 `AGENT_SERVER_TEST_DB_URL` 指向一个名字含 `test` 的一次性数据库（本地用 `docker/docker-compose.local.yml` 的 postgres，建库和环境变量见[开发指南](docs/development.md)）；测试会清空该库的所有表，绝不能指向开发库或生产库，也不要把生产 URL 带进测试进程。
-- Headless 检查通过，不等于真实安装、OAuth 回调或远程 Runtime 会话已经验证。汇报时要说明哪些验证没有做。
-- CI（`.github/workflows/ci.yml`）按改动路径运行 Connector、Server、Web、Desktop 的 headless 检查和 DSH 插件检查：`connector/` 的改动会连带触发 Server 与插件，`server/` 的改动会连带触发插件，`contracts/`、主 CI 与未知工作流触发全部；`setup-yarn` 仅触发 Web、Desktop 和插件，独立工作流按各自范围验证。ACP/Pi 验证脚本仅触发对应验证，Connector 通用代码仍触发三平台 ACP。CI 不跑 ruff（仓库里还有历史 lint 问题），也不覆盖 Android / iOS，这些要靠本地检查。
+- HTTP、SSE、Watch 和 RPC 的响应与事件只增不改。新增字段应可选或有安全默认值，强类型客户端能解码缺少该字段的旧数据，并补相应回归测试。不得删除、改名、改变类型或枚举含义，也不要把可选输入改为必填。
+- 请求要能容忍扩展字段。旧端因新字段返回 `INVALID_ARGUMENT` 时，确认是该字段导致后才去掉扩展字段重试一次。遇到 `UNIMPLEMENTED` 或 `method_not_found`，隐藏或降级对应功能，保证其余流程可用。
+- 数据库先扩后缩，滚动升级期间保持旧实例可读写。本地配置、SQLite、IndexedDB 和更新源（`beta*.yml`、`latest*.yml`、Atom）也要保留旧版本的升级路径。
 
-## 跨端修改的规则
+## 分支、验证与交付
 
-- **契约优先**：修改 API 字段、实时事件或 Runtime 协议时，先更新 `contracts/` 或 `docs/api/`，再同步修改 Server、Connector 和所有受影响的客户端。Web / Desktop 的 `protocol:check` 用来发现契约偏差。
-- **能力驱动**：各 Runtime 支持的功能不同，客户端应当根据有效能力（见 [capabilities](docs/api/capabilities.md)）显示或隐藏功能，不要按 provider 名称写死判断。
-- **Server 分层**：`core` 不能导入外层；`services` 不能导入 FastAPI、API 模块或具体的 `Store`。这些规则由 `server/tests/test_architecture_boundaries.py` 强制检查。
-- **数据库**：schema 变化需要新增 Alembic 迁移 `server/migrations/versions/v2_N.py`，编号接着现有最大值递增，不要修改已发布的迁移。并行 PR 撞号时，后合入的 PR 改号，步骤见[开发指南](docs/development.md#并行-pr-的数据库迁移)。
-- 多端功能（例如排队消息、计划审阅）通常要同时修改 Web、Desktop、Android、iOS。如果只修改了其中一部分，要在 PR 中写明哪些端还没有跟进。
+- 通过 PR 合入 `main`。一个独立目标用一个短期分支和一个 PR。同一目标的代码、测试、说明和评审修订沿用该分支。只调查或讨论无需建分支。新任务从最新 `main` 建 `<type>/<domain>/<topic>`，多端用 `+`，如 `fix/conn+fe/session-refresh`。文档和全仓可用 `docs`、`all`。Connector 用 `conn`，Windows 保留名 `con` 不能用作目录。
+- 单线工作复用已有目录，确需并行才开 Worktree。不要切换或清理别人的工作现场。合入后核对 PR、分支最新提交和工作区，确认没有其他人使用、没有未合入或未保存的内容，再清理自己创建的临时工作树和分支。远程跟踪记录可用 `git fetch --prune origin` 刷新。
+- 各模块独立构建。按改动运行对应检查，区分无界面测试、模拟器和真机实测。不要自动触发收费的 macOS CI。评审通过不等于已授权合并、部署或发布。Alpha 验证和 CI 通过后，维护者仅在发版或明确获准同步时使用 `scripts/alpha-sync.mjs promote`，随后执行 `check`，禁止手工跨通道复制。
+- 提交用 Conventional Commits，如 `fix(fe): 保留刷新期间新建的会话`。只提交相关变更，不带 lockfile、构建产物、本地配置或调试记录。PR 说明验证结果、未验证项和未跟进的端。
+- 用户能感知的变化在同一 PR 更新 [CHANGELOG.md](CHANGELOG.md) 的「未发布」节，写法和统一升版命令见 [版本管理](docs/versioning.md)。功能、接口或配置变化同步更新相应说明和应用内帮助。
+- 界面文案与帮助遵循 [写作规范](.agents/skills/apple-ux-writing/SKILL.md) 和[词表](.agents/skills/apple-ux-writing/references/glossary.md)。中文为主，README 各语言版本同步修改。双语文档按块审阅后运行 `node scripts/docs-blocks.mjs check`。
 
-## 版本号
+<!-- meshcall:begin -->
+## MeshCall
 
-遵循[版本号规则](docs/versioning.md)：`2.0.x` 是各端独立的小版本更新，`2.x.0` 是接口更新，`x.0.0` 是架构变更。只有 PATCH 允许各端不同；修改跨端接口时不能只升 PATCH，并且升 MINOR 或 MAJOR 时要更新**所有端**的版本号（文件位置见该文档）。
-
-## 更新日志
-
-根目录的 [CHANGELOG.md](CHANGELOG.md) 写给用户和部署者，记录每个版本里他们能感知到的变化。`docs/releases/<版本>.md` 是发布说明，记录接口变化、各端最低配套版本、数据库迁移、已知限制和安装包记录。两份文档分工不同：一个改动可以同时出现在两边，但写法不同，不要互相照抄。
-
-**什么时候更新**
-
-- 改动本身的 PR 里就更新 CHANGELOG.md，不要留到发版时再补。只有用户感知不到的改动可以不写：测试、CI、重构、版本号、只面向开发者的文档，以及被同一版本后续提交撤销的方案。
-- 同一个未发布版本里，后面的 PR 修正、扩展或推翻了已有条目时，直接改那一条并补上新的 PR 号，让它描述最终行为，不要另起一条「修复上一条」。被撤销的方案要从 CHANGELOG 里删掉。
-- PR 合并前，如果 main 上又合入了别的条目，按 main 的版本解决冲突，保留双方的条目。
-- 发版时，把「未发布」标题改成 `## x.y.z（YYYY-MM-DD）`，用 `git log v<上一版本>..main --no-merges` 核对有没有漏掉的用户可见改动，再在最上面新建下一个版本的「未发布」节。
-
-**写在哪里**
-
-- 写进最上面的「未发布」版本节，放到对应分类下：升级须知、会话创建与消息交付、Codex 与 Claude、DSH 同步、Desktop、本机连接、所有权与日志、Web 与 Desktop 界面、Android、iOS、文档。现有分类都不合适时再新增；不要新建只有一条的分类。
-- 需要用户或部署者动手的变化写进「升级须知」，并在发布说明里写清楚细节。例如：必须一起升级的端、数据库迁移、删除的接口或配置、提高的最低版本。
-- 一个 PR 涉及多个分类时，每个分类各写一句与该分类有关的内容；只影响某一端的改动放进那一端的分类。
-
-**怎么写**
-
-- 每项一句话，用中文写用户看到的结果或修好的现象，不写实现方式。修 bug 写「修复……」或「……不再……」，新功能写用户现在能做什么。
-- 主语是功能或用户。不出现函数名、文件路径、内部类型或协议字段；用户能直接用到的命令、设置项、界面文字和环境变量可以写，用反引号括起来，界面文字用「」。
-- 同一功能的多个 PR 合成一条。要点实在多时用子列表，PR 链接单独放在子列表后面一行。
-- 每项末尾用全角括号附 PR 链接，例如 `（[#452](https://github.com/anywhere-labs/Agents-Anywhere/pull/452)）`，多个 PR 用「、」分隔；没有 PR 的直接提交，用 8 位提交哈希链接代替。
-- 示例：
-  - 好：「依赖下载失败时，可以在启动弹窗里切换 PyPI 镜像或清空缓存重试。」
-  - 不好：「`acquireOwnership` 失败时附加 `OwnershipRecovery`，renderer 渲染 MirrorChoices。」（写的是实现）
-  - 不好：「优化 Desktop 启动。」（看不出变化了什么）
-
-## 提交与 PR
-
-- 从最新的 `main` 创建分支，分支名为 `<type>/<domain>/<topic>`：type 与提交信息的类型一致（`feat`、`fix`、`docs`、`chore`、`refactor` 等）；domain 用缩写：`fe`（Web）、`be`（Server）、`con`（Connector）、`dsk`（Desktop）、`apk`（Android）、`ios`、`dsh`、`docs`，同时涉及多个 domain 时用 `+` 连接。例如 `feat/con/codex-ipc-takeover`、`fix/ios/testflight-entry`、`feat/con+be/runtime-phase`。
-- 提交信息使用 Conventional Commits，并带上作用域，例如 `fix(dsh): ...`、`feat(android): ...`、`docs(ios): ...`。正文可以用中文或英文。
-- 用户能感知到的改动，要在同一个 PR 里更新 [CHANGELOG.md](CHANGELOG.md)，规则见上一节。
-- 一个 PR 只做一件事。不要顺手提交与任务无关的本地改动、部署检查点或调试产物（`.local-dev/`、截图、日志）。
-- 不要提交凭据、签名证书、`.env` 文件或生产地址中的密钥。签名、公证和发布流程见各子项目的 README。
-
-## 文档
-
-- 面向用户的文档以中文为主；README 有中英两个版本（`README.md` / `README.en.md` / `README.zh-CN.md`），修改其中一个时要同步其他版本。
-- 功能或接口变化后，更新对应的 README、`docs/` 页面、发布说明或 CHANGELOG.md，不要让文档描述已经不存在的行为。
+This project uses MeshCall (typed RPC through a Router). Read
+`.agents/skills/meshcall/SKILL.md` before touching services or clients.
+Explore a running mesh with `meshcall router inspect`, call with
+`meshcall call svc.method '{json}'`, and set `MESHCALL_STRICT=1` while
+editing a service so contract warnings fail with a hint.
+<!-- meshcall:end -->

@@ -9,12 +9,12 @@ from pydantic import BaseModel, Field
 
 from aa_control.api.deps import (
     bearer_token,
-    current_user,
     get_auth_service,
     get_mcp_service,
     public_origin,
+    require_full_user,
 )
-from aa_control.core.errors import UnauthenticatedError, ValidationError
+from aa_control.core.errors import ForbiddenError, UnauthenticatedError, ValidationError
 from aa_control.core.models import OkResponse, UserView
 from aa_control.services.auth_service import AuthService
 from aa_control.services.mcp_service import McpService
@@ -55,9 +55,18 @@ async def oauth_authorization_server(
 
 @router.post("/oauth/register", status_code=201)
 async def oauth_register_client(
+    request: Request,
     payload: McpDynamicClientRegisterRequest,
+    auth: Annotated[AuthService, Depends(get_auth_service)],
     mcp: Annotated[McpService, Depends(get_mcp_service)],
 ) -> dict[str, Any]:
+    client_host = request.client.host if request.client else "unknown"
+    await auth.enforce_rate_limit(
+        bucket=f"mcp-oauth-register:{client_host}",
+        limit=20,
+        window_seconds=60,
+        message="OAuth client registration rate limit exceeded",
+    )
     return await mcp.register_client(
         client_name=payload.client_name,
         redirect_uris=payload.redirect_uris,
@@ -74,18 +83,24 @@ async def oauth_authorize_preview(
     scope: str = "",
     authorization: str | None = Header(default=None),
 ) -> dict[str, Any] | RedirectResponse:
-    # A browser navigation (an MCP client opening the authorization endpoint) never carries a Bearer
-    # header: hand it to the Web consent page with the untouched query. Bearer callers get JSON.
     if not authorization:
         consent_url = mcp.consent_page_redirect(request.url.query)
         if consent_url is not None:
             return RedirectResponse(consent_url, status_code=302, headers={"Cache-Control": "no-store"})
-    user = await auth.authenticate_access_token(bearer_token(authorization))
+    token = bearer_token(authorization)
+    if token.startswith("aamcp_"):
+        raise ForbiddenError("MCP tokens cannot authorize OAuth apps", code="oauth_app_forbidden")
+    session = await auth.authenticate_access_token_session(token)
+    if session.access_level != "full":
+        raise ForbiddenError(
+            "OAuth consent requires a full user session (device-tier tokens are not permitted)",
+            code="full_access_required",
+        )
     if not client_id or not redirect_uri:
         raise ValidationError("client_id and redirect_uri are required")
     requested = [s for s in scope.split() if s]
     return await mcp.consent_preview(
-        user_id=user.id,
+        user_id=session.user.id,
         client_id=client_id,
         redirect_uri=redirect_uri,
         requested_scopes=requested,
@@ -95,7 +110,7 @@ async def oauth_authorize_preview(
 @router.post("/oauth/authorize")
 async def oauth_authorize_approve(
     payload: McpAuthorizeApproveRequest,
-    user: Annotated[UserView, Depends(current_user)],
+    user: Annotated[UserView, Depends(require_full_user)],
     mcp: Annotated[McpService, Depends(get_mcp_service)],
 ) -> dict[str, Any]:
     code = await mcp.approve_authorization(
@@ -119,6 +134,8 @@ async def oauth_authorize_approve(
 
 @router.post("/oauth/token")
 async def oauth_token(
+    request: Request,
+    auth: Annotated[AuthService, Depends(get_auth_service)],
     mcp: Annotated[McpService, Depends(get_mcp_service)],
     grant_type: str = Form(...),
     client_id: str = Form(...),
@@ -126,6 +143,13 @@ async def oauth_token(
     redirect_uri: str = Form(...),
     code_verifier: str = Form(...),
 ) -> JSONResponse:
+    client_host = request.client.host if request.client else "unknown"
+    await auth.enforce_rate_limit(
+        bucket=f"mcp-oauth-token:{client_host}",
+        limit=60,
+        window_seconds=60,
+        message="OAuth token exchange rate limit exceeded",
+    )
     if grant_type != "authorization_code":
         return JSONResponse(status_code=400, content={"error": "unsupported_grant_type"})
     result = await mcp.exchange_code(
@@ -142,7 +166,7 @@ async def oauth_token(
 
 @router.get("/mcp/grants")
 async def list_mcp_grants(
-    user: Annotated[UserView, Depends(current_user)],
+    user: Annotated[UserView, Depends(require_full_user)],
     mcp: Annotated[McpService, Depends(get_mcp_service)],
 ) -> dict[str, Any]:
     return {"grants": await mcp.list_grants(user.id)}
@@ -151,7 +175,7 @@ async def list_mcp_grants(
 @router.delete("/mcp/grants/{grant_id}", response_model=OkResponse)
 async def revoke_mcp_grant(
     grant_id: str,
-    user: Annotated[UserView, Depends(current_user)],
+    user: Annotated[UserView, Depends(require_full_user)],
     mcp: Annotated[McpService, Depends(get_mcp_service)],
 ) -> OkResponse:
     revoked = await mcp.revoke_grant(user_id=user.id, grant_id=grant_id)

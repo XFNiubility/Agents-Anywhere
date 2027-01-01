@@ -1,22 +1,49 @@
-# web-v3 (Next.js standalone). Build from the repository root:
-#   docker build -f docker/v3/web.Dockerfile .
-FROM node:22-alpine AS build
-WORKDIR /app
+FROM node:22-alpine AS builder
+WORKDIR /repo
 RUN corepack enable
-COPY web-v3/package.json web-v3/.yarnrc.yml ./
-RUN yarn install
-COPY web-v3/ ./
-# Rewrites are fixed at build time: the browser calls /api/control/*, Next forwards it to the control plane.
-ARG AA_CONTROL_SERVER_URL=http://control:8080
-ENV AA_CONTROL_SERVER_URL=$AA_CONTROL_SERVER_URL NEXT_TELEMETRY_DISABLED=1
-RUN yarn build && mkdir -p public
 
-FROM node:22-alpine
+ARG NEXT_PUBLIC_AA_CONTROL_URL=/api/control
+ARG YARN_NPM_REGISTRY_SERVER=https://registry.npmjs.org
+ARG COREPACK_NPM_REGISTRY=https://registry.npmjs.org
+ENV NEXT_PUBLIC_AA_CONTROL_URL=$NEXT_PUBLIC_AA_CONTROL_URL
+ENV YARN_NPM_REGISTRY_SERVER=$YARN_NPM_REGISTRY_SERVER
+ENV YARN_REGISTRY=$YARN_NPM_REGISTRY_SERVER
+ENV COREPACK_NPM_REGISTRY=$COREPACK_NPM_REGISTRY
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+ENV NEXT_TELEMETRY_DISABLED=1
+
+COPY vendor/aap ./vendor/aap
+WORKDIR /repo/vendor/aap
+RUN --mount=type=cache,target=/usr/local/share/.cache/yarn \
+    --mount=type=cache,target=/root/.cache/node/corepack \
+    corepack yarn install --non-interactive --ignore-scripts --no-lockfile \
+    && corepack yarn --cwd packages/aap-ts build
+
+WORKDIR /repo
+COPY web-v3/package.json web-v3/.yarnrc.yml ./web-v3/
+
+WORKDIR /repo/web-v3
+RUN --mount=type=cache,target=/root/.yarn/berry/cache \
+    --mount=type=cache,target=/root/.cache/node/corepack \
+    rm -f /root/.yarn/berry/cache/@anywhere-labs-aap*.zip \
+    && yarn install --no-immutable
+
+WORKDIR /repo
+COPY changelog ./changelog
+COPY web-v3 ./web-v3
+WORKDIR /repo/web-v3
+RUN yarn build
+
+FROM node:22-alpine AS runner
 WORKDIR /app
-ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000
-COPY --from=build /app/.next/standalone ./
-COPY --from=build /app/.next/static ./.next/static
-COPY --from=build /app/public ./public
-USER node
+ENV NODE_ENV=production
+ENV NEXT_TELEMETRY_DISABLED=1
+ENV HOSTNAME=0.0.0.0
+ENV PORT=3000
+
+COPY --from=builder /repo/web-v3/.next/standalone ./
+COPY --from=builder /repo/web-v3/.next/static ./.next/static
+COPY --from=builder /repo/web-v3/public ./public
+
 EXPOSE 3000
 CMD ["node", "server.js"]

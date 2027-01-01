@@ -1,777 +1,1179 @@
 /**
- * `ConnectorHost`: one v3 Connector — state on disk, the device gate, sessions, terminals, agent runtimes, the four
- * MeshCall services, and the Router connections they are served on.
+ * `ConnectorHost`: thin Cordis v4 orchestrator assembling one Connector process.
  *
- * Two ways to reach Routers:
- *   - control-plane mode: `controlUrl` + device secret (from `identity.json` after `register`) → router tokens for
- *     every Router, plus the `aa.v3.Control/presence` stream;
- *   - direct mode: explicit `routers: [{ url, token? }]` (local tests, Desktop's embedded Router).
+ * All long-lived subsystems live as Cordis v4 Services / child Fibers on `#ctx`:
+ *   - `hostBus`             (`ConnectorHostBusService`)
+ *   - `storage`             (`ConnectorStorageService`: `StateDb` / `CacheDb` / `LogStore`)
+ *   - `security`            (`ConnectorSecurityService`: `SasPairingManager` / `DeviceGate`)
+ *   - `agentConfig`         (`AgentConfigService`)
+ *   - `agentDrivers`        (`AgentDriverRegistryService` + 8 built-in Driver Plugins)
+ *   - `agentSupervisor`     (`AgentSupervisorService` + per-Agent child Fibers)
+ *   - `terminals` / `previews` / `telemetry` / `hub`
+ *   - `account` / `pairing` / `remoteUpdate`
+ *   - `rpcServices`         (`ConnectorRpcServicesService`: 7 business services + LocalAdmin + DeviceAdmin)
+ *   - `localMesh`           (`LocalMeshService` + `LocalBusinessMeshPlugin`)
+ *   - `localMcpCoordinator` (`LocalMcpCoordinatorService` + dynamic `LocalMcpService` Fiber)
+ *   - `lanCoordinator`      (`LanCoordinatorService` + dynamic `LanRuntimeService` / `LanMdnsPlugin`)
+ *   - `remoteConnection`    (`RemoteConnectionService` + dynamic `RemoteMeshService` + Presence / Push / LinkMonitor / AppearanceSync)
  *
- * Mounts per Router:
- *   - `aa.v3.DeviceAdmin` without tunnels: the control plane can always call it, encrypted or not;
- *   - `aa.v3.Sessions`, `aa.v3.Terminals`, `aa.v3.Device` with tunnels; on an encrypted device also
- *     `requireE2E` + `requireE2EPeer`, so MeshCall itself refuses anything but a paired E2E session (and the gate
- *     checks again in every handler).
- *
- * Mode switch (docs/v3/e2ee-admission-proposal.md §7): stop serving and drop every connection and stream first,
- * then persist the new mode, then serve again under the new policy. Switching to encrypted flips the gate before
- * anything else, so no call slips through in the gap.
+ * `ConnectorHost` itself stays a clean facade implementing `LocalAdminController` and
+ * `DeviceAdminController` plus single-instance lock & root Fiber lifecycle.
  */
 
-import { randomBytes } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
-import { generateE2EKey, Mesh, Router, type RunningServer } from "meshcall";
+import { Context } from "cordis";
+import { Mesh, Router, type RouterCredentials } from "meshcall";
 
-import type { AcpRuntimePreset, AgentUpdate } from "../core/config.js";
-import { DeviceGate, type DeviceGateOptions, type PairingHint, type PairingPayload } from "../core/gate.js";
-import { SessionStore } from "../core/session-store.js";
-import { AcpRuntimeHost, type PushEvent } from "../runtime/acp-host.js";
-import { devicePlatform, removeSessionAttachments, type DriveDownload } from "../runtime/device-ops.js";
-import { StateStore, type ConnectorSettings, type DeviceIdentity, type DeviceMode, type PairedClientEntry } from "../runtime/state-store.js";
-import { TerminalManager } from "../runtime/terminal-manager.js";
-import { DeviceAdminService, TunnelStreamTracker } from "../rpc/device-admin-service.js";
-import { DeviceService, type AgentStatus } from "../rpc/device-service.js";
-import { SessionsService } from "../rpc/sessions-service.js";
-import { TerminalsService } from "../rpc/terminals-service.js";
 import {
-  backoffDelay,
-  ControlPresenceClient,
-  fetchDeviceRouterTokens,
-  fetchDriveDownload,
-  isUnauthenticated,
-  type PresenceSummary,
+  getChannelProfile,
+  resolveChannel,
+  type AppChannel,
+  type ChannelIdentity,
+} from "../common/channel.js";
+import { resolveOnlineDeviceName } from "../common/device-name.js";
+import {
+  clearSystemProxyCache,
+  createProxyFetch,
+  detectSystemProxy,
+  installGlobalServiceProxyAgents,
+  redactProxyUrl,
+  resolveFrpcProxyUrl,
+  type ProxyConfig,
+} from "../common/network-proxy.js";
+import {
+  AAP_MESHCALL_AGENTS_SERVICE,
+  AAP_MESHCALL_SESSIONS_SERVICE,
+  type DeviceMode,
+} from "../contracts/timeline-types.js";
+import type { AgentConfigEnvOptions } from "../runtime/agent-config/index.js";
+import type { AgentHandlerFactory } from "../runtime/agents/agent-process.js";
+import {
+  AgentDriverRegistryService,
+  AgentSupervisorService,
+} from "../runtime/agents/drivers/index.js";
+import type {
+  MultiAgentAapHub,
+  MultiAgentAapHubOptions,
+} from "../runtime/agents/multi-agent-aap-hub.js";
+import type {
+  LanBindMode,
+  LanDiscoveredDevice,
+  LanHelloPayload,
+  LanPairedClientInfo,
+  LanPairingQrResult,
+  LanPeerInfo,
+  LanStatus,
+  PollLanPeerPairingResult,
+  StartLanPeerPairingResult,
+} from "../runtime/lan/index.js";
+import type { FrpcRunner } from "../runtime/preview/preview-manager.js";
+import {
+  isTelemetryDisabledByEnv,
+  type TelemetryReporter,
+  type TelemetryReporterOptions,
+} from "../runtime/telemetry/telemetry-reporter.js";
+import { BUSINESS_SERVICES, type DeviceGate } from "../security/device-gate.js";
+import type {
+  SasPairingDecision,
+  SasPairingListener,
+  SasPairingManager,
+  SasPairingManagerOptions,
+  SasPairingResolveResult,
+  SasPairingView,
+} from "../security/sas-pairing.js";
+import type {
+  CloseTunnelSessionsInput,
+  DeviceAdminController,
+  DeviceAdminProfile,
+  DeviceUpdateInfo,
+  RevokeCollaboratorClientsInput,
+  RevokeCollaboratorClientsResult,
+} from "../services/device-admin-service.js";
+import type {
+  DeviceRemoteUpdateState,
+  LocalAdminHostUpdateCommand,
+} from "../common/remote-update-schemas.js";
+import type {
+  LocalAdminAccessLevel,
+  LocalAdminAccessToken,
+  LocalAdminAuthStatus,
+  LocalAdminController,
+  LocalAdminLocalClientOptions,
+  LocalAdminLocalMcpConfig,
+  LocalAdminLocalToken,
+  LocalAdminLocalTunnel,
+  LocalAdminLoginHandoffStart,
+  LocalAdminLoginStart,
+  LocalAdminLoginState,
+  LocalAdminStatus,
+} from "../services/local-admin-service.js";
+import type { CacheDb } from "../storage/cache-db.js";
+import {
+  ConnectorLock,
+  readLocalAdminDiscovery,
+  type LocalAdminDiscovery,
+  type LocalAdminProbeResult,
+  type LockHostMode,
+} from "../storage/lock.js";
+import type { LogStore } from "../storage/log-store.js";
+import type { PairedClientRecord, StateDb } from "../storage/state-db.js";
+import {
+  CloudClient,
+  CloudHttpError,
   type RouterTokenEntry,
-} from "./control-client.js";
-import { LocalRouterHost, type LocalRouterDescriptor, type LocalRouterHostOptions } from "./local-router.js";
+} from "./cloud-client.js";
+import {
+  AccountService,
+  AgentConfigService,
+  AgentHubService,
+  CloudAppearanceSyncPlugin,
+  ConnectorHostBusService,
+  ConnectorRpcServicesService,
+  ConnectorSecurityService,
+  ConnectorStorageService,
+  HostLifecycleService,
+  HostRemoteUpdateService,
+  LanCoordinatorService,
+  LocalMcpCoordinatorService,
+  LocalMeshService,
+  PairingAndLanPeersService,
+  PENDING_LOGIN_KV_KEY,
+  PresencePlugin,
+  PreviewRuntimeService,
+  PushDispatcherPlugin,
+  REMOTE_LOGOUT_SEQ_KV_KEY,
+  RemoteConnectionService,
+  RemoteLinkMonitorPlugin,
+  TelemetryService,
+  TerminalRuntimeService,
+  type PersistedDeviceCodePendingLogin,
+  type PersistedHandoffPendingLogin,
+  type PersistedPendingLogin,
+} from "./cordis/index.js";
+import type { LocalRouterHost } from "./local-router-host.js";
+import { CONNECTOR_VERSION } from "../common/version.js";
 
-export const CONNECTOR_VERSION = "3.0.0-alpha.1";
+export { CONNECTOR_VERSION };
 
-export interface RouterTarget {
-  url: string;
-  /** MeshCall bearer token (`mk_…` / `mt_…`); omit for an open local Router. */
-  token?: string;
-  id?: string;
-}
-
-export interface ConnectorLogger {
-  info(message: string): void;
-  warn(message: string): void;
-  error(message: string): void;
-}
+const ADMIN_TOKEN_TTL_SECONDS = 29 * 24 * 3600;
+const LOCAL_TUNNEL_TTL_SECONDS = 24 * 3600;
+const DEFAULT_REMOTE_LINK_MONITOR_INTERVAL_MS = 2_000;
+const DEFAULT_NOTIFY_PUSH_COOLDOWN_MS = 4_000;
+const NOTIFY_PUSH_TIMEOUT_MS = 5_000;
 
 export interface ConnectorHostOptions {
-  /** Default `~/.agents-anywhere/connector-v3`. */
-  dataDir?: string;
-  /** Device id for direct mode when there is no `identity.json` yet (generated otherwise). */
-  deviceId?: string;
-  /** Direct mode: serve on these Routers. */
-  routers?: RouterTarget[];
-  /**
-   * Local-First mode: spawn a local Go `meshcall-router` bound to 127.0.0.1 with a generated 0600 auth file.
-   * Works standalone (no remote server) or alongside a remote control plane (hybrid local + cloud).
-   */
-  localRouter?: boolean | Omit<LocalRouterHostOptions, "dataDir">;
-  /** Control-plane mode (defaults to `identity.json`'s `control_url` / `device_secret`). */
-  controlUrl?: string;
-  deviceSecret?: string;
-  presets?: AcpRuntimePreset[];
-  /** Add the built-in agent presets that are installed here (see `defaultAcpPresets`). Default true. */
-  includeDefaultPresets?: boolean;
-  /** The Connector's own presets (`builtin` in `Device/agents`); default the built-in agents installed here. */
-  defaultPresets?: AcpRuntimePreset[];
-  /** `Sessions/prepare`: how long an unused prepared agent waits (default 10 min) and how many are kept (default 4). */
-  preparedTtlMs?: number;
-  maxPrepared?: number;
-  /**
-   * Close a session's agent after this long with nothing in flight, when the agent can restore its context (its
-   * next message starts it again and restores it). Default 15 min; 0 or null: never.
-   */
-  idleTtlMs?: number | null;
+  dataDir: string;
+  channel?: AppChannel;
+  mode?: LockHostMode;
   connectorVersion?: string;
+  host?: string;
+  port?: number;
+  /** Preferred loopback port for the local Streamable HTTP MCP server (`0` = ephemeral). */
+  mcpPort?: number;
+  routerBinaryPath?: string;
+  httpCorsOrigins?: string[];
+  frpcRunner?: FrpcRunner;
+  /** @deprecated Unused legacy option kept for test fixture compatibility; native agent-config stores inside `dataDir`. */
+  ccSwitchDir?: string;
+  /** Optional overrides for the first-party native agent config engine (tests). */
+  agentConfigOptions?: Partial<Omit<AgentConfigEnvOptions, "dataDir">>;
+  cloudClient?: CloudClient;
+  fetchImpl?: typeof fetch;
+  /** Used by `login_start` when the caller gives no `server_url` and no profile is active. */
+  defaultServerUrl?: string;
+  deviceName?: string;
+  agentHandlerFactory?: AgentHandlerFactory;
+  hubOptions?: Partial<MultiAgentAapHubOptions>;
+  sasOptions?: Partial<SasPairingManagerOptions>;
+  /** Presence heartbeats to `aa.v3.Control` (default on while online). */
+  enablePresence?: boolean;
+  /** Tests build the Mesh to the "cloud" edge Router here (default: bearer token from `fetchRouterTokens`). */
+  buildRemoteMesh?: (entry: RouterTokenEntry, credentials: { token: () => Promise<string> }) => Mesh;
+  /** Skip the single-instance lock (isolated sub-tests only). */
+  skipLock?: boolean;
+  /** `LocalAdmin/shutdown` hook. Default: `stop()`. */
+  onShutdownRequested?: (reason?: string) => void | Promise<void>;
+  /** Override presence heartbeat cadence (tests). */
   presenceIntervalMs?: number;
-  /** `send({ wait: true })` cap. */
-  waitTimeoutMs?: number;
-  onPushEvent?: (event: PushEvent) => void;
-  /** `DeviceAdmin/check_update`: look for an update locally. Never runs server-provided code. */
-  onCheckUpdate?: (channel: string | undefined) => void | Promise<void>;
-  onPairingConfirm?: DeviceGateOptions["onPairingConfirm"];
-  onClientPaired?: (entry: PairedClientEntry) => void;
-  /** Told after every mode switch completed. */
-  onModeChanged?: (mode: DeviceMode) => void;
-  logger?: ConnectorLogger;
-  fetch?: typeof fetch;
+  /** Override remote router link health check cadence (tests). */
+  remoteLinkMonitorIntervalMs?: number;
+  /** Per-session push notification cooldown in ms (default 4000; 0 disables). */
+  notifyPushCooldownMs?: number;
+  /** Force-install global HTTP/HTTPS proxy routing agents even when test hooks are injected. */
+  enableGlobalProxyAgents?: boolean;
+  /** Optional LAN runtime test/runtime flags (e.g. disable UDP multicast mDNS in isolated unit tests). */
+  lanOptions?: {
+    disableMdns?: boolean;
+    allowPortFallback?: boolean;
+  };
+  /** Optional overrides for the built-in anonymized telemetry reporter (primarily for tests). */
+  telemetryOptions?: Partial<TelemetryReporterOptions>;
 }
 
-interface ServingRouter {
-  target: RouterTarget;
-  mesh: Mesh;
-  running: RunningServer;
+export interface ConnectorReadyPayload {
+  v: 1;
+  event: "ready";
+  router_url: string;
+  http_url: string;
+  admin_token: string;
+  local_tunnel: { credential: string; device_id: string; expires_at: string };
+  logged_in: boolean;
+  online: boolean;
+  mode: DeviceMode | null;
+  e2e_public_key: string | null;
+  connector_version: string;
+  data_dir: string;
 }
 
-const silentLogger: ConnectorLogger = { info: () => undefined, warn: () => undefined, error: () => undefined };
+/** Short-lived `LocalAdmin/status` probe used by `ConnectorLock.acquire` (spec 1.8, step 2). */
+export async function probeLocalAdminOverMesh(
+  discovery: LocalAdminDiscovery,
+  timeoutMs: number,
+): Promise<LocalAdminProbeResult | null> {
+  let mesh: Mesh | undefined;
+  let finished = false;
+  const work = (async (): Promise<LocalAdminProbeResult | null> => {
+    const connected = await Mesh.connect(new Router(discovery.router_url), {
+      token: discovery.admin_token,
+      retry: false,
+    });
+    if (finished) {
+      await connected.close().catch(() => undefined);
+      return null;
+    }
+    mesh = connected;
+    const status = await connected.unary<Record<string, never>, LocalAdminStatus>(
+      "aa.v3.LocalAdmin",
+      "status",
+      {},
+      { timeoutMs },
+    );
+    return {
+      pid: status.pid,
+      instance_nonce: status.instance_nonce,
+      mode: status.host_mode,
+      connector_version: status.connector_version,
+      router_url: status.router_url,
+      data_dir: status.data_dir,
+    };
+  })();
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([work.catch(() => null), timeout]);
+  } finally {
+    finished = true;
+    if (timer) clearTimeout(timer);
+    void work.catch(() => undefined);
+    if (mesh) await mesh.close().catch(() => undefined);
+  }
+}
 
-export class ConnectorHost {
+export {
+  PENDING_LOGIN_KV_KEY,
+  REMOTE_LOGOUT_SEQ_KV_KEY,
+  type PersistedDeviceCodePendingLogin,
+  type PersistedHandoffPendingLogin,
+  type PersistedPendingLogin,
+};
+
+export class ConnectorHost implements LocalAdminController, DeviceAdminController {
   readonly options: ConnectorHostOptions;
-  readonly state: StateStore;
-  readonly streams = new TunnelStreamTracker();
-  readonly startedAt = Date.now();
+  readonly channel: AppChannel;
+  readonly #channelProfile: ChannelIdentity;
+  readonly dataDir: string;
+  readonly hostMode: LockHostMode;
   readonly connectorVersion: string;
 
-  #logger: ConnectorLogger;
-  #settings: ConnectorSettings | undefined;
-  #identity: DeviceIdentity | undefined;
-  #gate: DeviceGate | undefined;
-  #store: SessionStore | undefined;
-  #terminals: TerminalManager | undefined;
-  #runtimes: AcpRuntimeHost | undefined;
-  #services: { admin: DeviceAdminService; sessions: SessionsService; device: DeviceService; terminals: TerminalsService } | undefined;
-  #presence: ControlPresenceClient | undefined;
-  #localRouter: LocalRouterHost | undefined;
-  #localRouterDescriptor: LocalRouterDescriptor | undefined;
-  #serving: ServingRouter[] = [];
-  #targets: RouterTarget[] = [];
-  #controlMode = false;
   #started = false;
-  #stopping = false;
-  #initPromise: Promise<void> | undefined;
-  /** Mode switches and restarts run one at a time. */
-  #lifecycle: Promise<unknown> = Promise.resolve();
-  #persistTimer: NodeJS.Timeout | undefined;
-  #persisting: Promise<void> = Promise.resolve();
-  #restartAttempts = new Map<string, number>();
-  /** Bumped whenever serving stops, so retries scheduled for an earlier round give up. */
-  #generation = 0;
-  /** Background retries of Routers that could not be served on (unreachable at startup, or a failed restart). */
-  #retryTimers = new Map<string, NodeJS.Timeout>();
+  #startInFlight: Promise<ConnectorReadyPayload> | null = null;
+  #stopRequested = false;
+  #stopping: Promise<void> | null = null;
+  #startedAt = new Date().toISOString();
+  #instanceNonce = randomUUID();
 
-  constructor(options: ConnectorHostOptions = {}) {
+  readonly #ctx = new Context();
+  #hostBus: ConnectorHostBusService | null = null;
+  #hostLifecycle: HostLifecycleService | null = null;
+  #storage: ConnectorStorageService | null = null;
+  #security: ConnectorSecurityService | null = null;
+  #hubService: AgentHubService | null = null;
+  #telemetryService: TelemetryService | null = null;
+  #accountService: AccountService | null = null;
+  #pairingService: PairingAndLanPeersService | null = null;
+  #remoteUpdateService: HostRemoteUpdateService | null = null;
+  #localMeshService: LocalMeshService | null = null;
+  #localMcpCoordinator: LocalMcpCoordinatorService | null = null;
+  #lanCoordinator: LanCoordinatorService | null = null;
+  #remoteConnection: RemoteConnectionService | null = null;
+
+  #lock: ConnectorLock | null = null;
+  #releaseGlobalProxyAgents: (() => void) | null = null;
+  #statusListeners = new Set<(s: LocalAdminStatus) => void>();
+  #adminToken = "";
+  #readyPayload: ConnectorReadyPayload | null = null;
+
+  constructor(options: ConnectorHostOptions) {
     this.options = options;
-    this.state = new StateStore(options.dataDir === undefined ? {} : { dataDir: options.dataDir });
+    this.channel = resolveChannel(options.channel ? { channel: options.channel } : undefined);
+    this.#channelProfile = getChannelProfile(this.channel);
+    this.dataDir = options.dataDir;
+    this.hostMode = options.mode ?? "cli";
     this.connectorVersion = options.connectorVersion ?? CONNECTOR_VERSION;
-    this.#logger = options.logger ?? silentLogger;
   }
 
-  // ── Accessors (after init) ──
+  // ── accessors (tests, hosts) ───────────────────────────────────────────────────────────────────────────────────
 
-  get deviceId(): string {
-    return this.#need(this.#identity, "identity").device_id;
+  get stateDb(): StateDb {
+    return this.#storage!.stateDb;
+  }
+  get cacheDb(): CacheDb {
+    return this.#storage!.cacheDb;
+  }
+  get logStore(): LogStore {
+    return this.#storage!.logStore;
+  }
+  get hub(): MultiAgentAapHub {
+    return this.#hubService!.hub;
   }
   get gate(): DeviceGate {
-    return this.#need(this.#gate, "gate");
+    return this.#security!.gate;
   }
-  get store(): SessionStore {
-    return this.#need(this.#store, "store");
+  get sas(): SasPairingManager {
+    return this.#security!.sas;
   }
-  get terminals(): TerminalManager {
-    return this.#need(this.#terminals, "terminals");
+  get cordis(): Context {
+    return this.#ctx;
   }
-  get runtimes(): AcpRuntimeHost {
-    return this.#need(this.#runtimes, "runtimes");
+  get telemetry(): TelemetryReporter | null {
+    return this.#telemetryService?.reporter ?? null;
   }
-  get sessionsService(): SessionsService {
-    return this.#need(this.#services, "services").sessions;
+  get localRouter(): LocalRouterHost {
+    if (!this.#localMeshService) throw new Error("ConnectorHost is not started");
+    return this.#localMeshService.router;
   }
-  get deviceService(): DeviceService {
-    return this.#need(this.#services, "services").device;
+  get ready(): ConnectorReadyPayload {
+    if (!this.#readyPayload) throw new Error("ConnectorHost is not started");
+    return this.#readyPayload;
   }
-  get settings(): ConnectorSettings {
-    return { ...this.#need(this.#settings, "settings") };
+  get instanceNonce(): string {
+    return this.#lock?.instanceNonce ?? this.#instanceNonce;
   }
-  get mode(): DeviceMode {
-    return this.gate.mode;
-  }
-  get identity(): DeviceIdentity {
-    return { ...this.#need(this.#identity, "identity") };
-  }
-
-  /** Cloud-drive download links as this device, or undefined without a control plane (local/direct mode). */
-  driveDownloader(): ((fileId: string) => Promise<DriveDownload>) | undefined {
-    const identity = this.#identity;
-    const controlUrl = this.options.controlUrl ?? identity?.control_url;
-    if (!identity || !controlUrl || !identity.device_secret) return undefined;
-    return (fileId) =>
-      fetchDriveDownload({ controlUrl, deviceId: identity.device_id, deviceSecret: identity.device_secret, fileId });
-  }
-  get isServing(): boolean {
-    return this.#serving.length > 0;
-  }
-  get presence(): ControlPresenceClient | undefined {
-    return this.#presence;
-  }
-  get localRouter(): LocalRouterHost | undefined {
-    return this.#localRouter;
-  }
-  get localRouterDescriptor(): LocalRouterDescriptor | undefined {
-    return this.#localRouterDescriptor;
+  get remoteConnected(): boolean {
+    return this.#remoteConnection?.isConnected ?? false;
   }
 
-  // ── Lifecycle ──
-
-  /** Load state, make sure the device key exists, build everything. Idempotent; `start()` calls it. */
-  init(): Promise<void> {
-    this.#initPromise ??= this.#init().catch((error: unknown) => {
-      this.#initPromise = undefined;
-      throw error;
-    });
-    return this.#initPromise;
+  #log(level: "info" | "warn", message: string, fields?: Record<string, unknown>): void {
+    this.#hostLifecycle?.log(level, message, fields);
   }
 
-  async #init(): Promise<void> {
-    const state = this.state;
-    await state.init();
-    const settings = await state.loadSettings();
-    let identity = await state.loadIdentity();
-    const controlUrl = this.options.controlUrl ?? identity?.control_url;
-    const isControlUrl = controlUrl !== undefined && /^https?:\/\//u.test(controlUrl);
-    if (identity === null) {
-      const explicit = this.options.deviceId !== undefined && this.options.deviceSecret !== undefined;
-      if (this.options.routers === undefined && !this.options.localRouter && isControlUrl && !explicit) {
-        throw new Error("this device is not registered: run `aa-connector register` first");
-      }
-      identity = {
-        device_id: this.options.deviceId ?? `dev_${randomBytes(12).toString("base64url")}`,
-        device_secret: this.options.deviceSecret ?? randomBytes(24).toString("base64url"),
-        control_url: controlUrl ?? "direct:",
-      };
-    }
-    if (identity.e2e_private_key === undefined || identity.e2e_public_key === undefined) {
-      // The device's static X25519 key: made once, kept in identity.json (0600), never sent anywhere.
-      const keys = await generateE2EKey();
-      identity = { ...identity, e2e_private_key: keys.privateKey, e2e_public_key: keys.publicKey };
-    }
-    await state.saveIdentity(identity);
-    this.#identity = identity;
-    this.#settings = settings;
-
-    const gateOptions: DeviceGateOptions = {
-      instanceId: identity.device_id,
-      e2ePrivateKey: identity.e2e_private_key as string,
-      e2ePublicKey: identity.e2e_public_key as string,
-      mode: settings.mode,
-      allowMcp: settings.allow_mcp,
-      requirePairingConfirm: settings.require_pairing_confirm,
-      pairedClients: await state.loadPairedClients(),
-      onStateChange: (clients) => state.savePairedClients(clients),
-    };
-    if (this.options.onPairingConfirm) gateOptions.onPairingConfirm = this.options.onPairingConfirm;
-    if (this.options.onClientPaired) gateOptions.onClientPaired = this.options.onClientPaired;
-    const gate = new DeviceGate(gateOptions);
-    this.#gate = gate;
-
-    const store = new SessionStore({ device: { id: identity.device_id, name: settings.device_name }, onChange: () => this.#schedulePersist() });
-    try {
-      const saved = await state.loadSessionsSnapshot();
-      if (saved.length > 0) store.loadSnapshot({ version: 1, sessions: saved });
-    } catch (error) {
-      this.#logger.warn(`could not restore saved sessions: ${String(error)}`);
-    }
-    this.#store = store;
-    this.#terminals = new TerminalManager();
-    this.#runtimes = new AcpRuntimeHost({
-      store,
-      presets: this.options.presets ?? [],
-      includeDefaultPresets: this.options.includeDefaultPresets ?? true,
-      ...(this.options.defaultPresets !== undefined ? { defaultPresets: this.options.defaultPresets } : {}),
-      agentSettings: await state.loadAgentSettings(),
-      onAgentSettingsChange: (agents) => state.saveAgentSettings(agents),
-      ...(this.options.preparedTtlMs !== undefined ? { preparedTtlMs: this.options.preparedTtlMs } : {}),
-      ...(this.options.maxPrepared !== undefined ? { maxPrepared: this.options.maxPrepared } : {}),
-      ...(this.options.idleTtlMs !== undefined ? { idleTtlMs: this.options.idleTtlMs } : {}),
-      maxFileBytes: () => this.#settings?.max_rpc_file_bytes ?? settings.max_rpc_file_bytes,
-      onPushEvent: (event) => this.#onPush(event),
-      clientInfo: { name: "agents-anywhere-connector", version: this.connectorVersion },
-      logger: { info: (message) => this.#logger.info(message), warn: (message) => this.#logger.warn(message) },
-    });
-
-    const host = this;
-    const sessions = new SessionsService({
-      gate,
-      store,
-      runtimes: this.#runtimes,
-      streams: this.streams,
-      onSessionDeleted: (session) => removeSessionAttachments(state.dataDir, { sessionId: session.id, projectDir: session.cwd }),
-      ...(this.options.waitTimeoutMs !== undefined ? { waitTimeoutMs: this.options.waitTimeoutMs } : {}),
-    });
-    this.#services = {
-      admin: new DeviceAdminService({
-        closeTunnelSessions: (tunnelId) => {
-          this.closeTunnelSessions(tunnelId);
-        },
-        rename: (name) => this.rename(name),
-        checkUpdate: (channel) => this.options.onCheckUpdate?.(channel),
-      }),
-      sessions,
-      device: new DeviceService({
-        gate,
-        get deviceId() {
-          return host.deviceId;
-        },
-        dataDir: state.dataDir,
-        connectorVersion: this.connectorVersion,
-        startedAt: this.startedAt,
-        settings: () => this.settings,
-        updateSettings: (patch) => this.updateSettings(patch, { deferModeSwitch: true }),
-        runtimes: () => this.runtimes.list(),
-        agents: () => this.agents(),
-        updateAgent: (id, update) => this.updateAgent(id, update),
-        stopAgent: (id, options) => this.stopAgent(id, options),
-        sessionCwd: (sessionId) => (store.has(sessionId) ? store.get(sessionId)?.cwd : undefined),
-        get driveDownload() {
-          return host.driveDownloader();
-        },
-        revokePairedClient: (clientPub) => this.revokePairedClient(clientPub),
-      }),
-      terminals: new TerminalsService({ gate, terminals: this.#terminals, streams: this.streams }),
-    };
+  #exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    return this.#hostLifecycle ? this.#hostLifecycle.exclusive(fn) : fn();
   }
 
-  /** Connect to the Routers (and the control plane) and serve. */
-  async start(): Promise<void> {
-    await this.init();
-    if (this.#started) return;
-    this.#stopping = false;
-    const identity = this.identity;
-    const targets: RouterTarget[] = [];
-
-    try {
-      if (this.options.localRouter) {
-        const lrOpts = typeof this.options.localRouter === "object" ? this.options.localRouter : {};
-        const lr = new LocalRouterHost({ dataDir: this.state.dataDir, ...lrOpts });
-        const descriptor = await lr.start(identity.device_id);
-        this.#localRouter = lr;
-        this.#localRouterDescriptor = descriptor;
-        const devToken = await lr.issueDeviceToken(identity.device_id);
-        targets.push({ id: "local-router", url: descriptor.url, token: devToken.token });
-        this.#logger.info(`local meshcall-router listening on ${descriptor.url} (http: ${descriptor.http_url})`);
-      }
-
-      if (this.options.routers !== undefined) {
-        this.#controlMode = false;
-        targets.push(...this.options.routers.map((r, i) => ({ ...r, id: r.id ?? `router-${i}` })));
-      } else {
-        const controlUrl = this.options.controlUrl ?? identity.control_url;
-        if (/^https?:\/\//u.test(controlUrl)) {
-          this.#controlMode = true;
-          const tokens = await this.#fetchTokens();
-          targets.push(...tokens.map(toTarget));
-          this.#presence = new ControlPresenceClient({
-            deviceId: identity.device_id,
-            platform: devicePlatform(),
-            connectorVersion: this.connectorVersion,
-            getMode: () => this.gate.mode,
-            getSummary: () => this.presenceSummary(),
-            e2ePublicKey: identity.e2e_public_key as string,
-            tokens,
-            refreshTokens: () => this.#fetchTokens(),
-            ...(this.options.presenceIntervalMs !== undefined ? { intervalMs: this.options.presenceIntervalMs } : {}),
-            log: (level, message) => (level === "warn" ? this.#logger.warn(message) : this.#logger.info(message)),
-          });
-        } else if (targets.length === 0) {
-          throw new Error("no Routers to serve on: pass `localRouter: true`, `routers`, or register the device with a control plane");
-        }
-      }
-
-      this.#targets = targets;
-      this.#started = true;
-      await this.#serveAll();
-    } catch (error) {
-      this.#started = false;
-      this.#presence = undefined;
-      await this.#localRouter?.stop().catch(() => undefined);
-      this.#localRouter = undefined;
-      this.#localRouterDescriptor = undefined;
-      throw error;
-    }
-    this.#presence?.start();
+  #activeInstanceId(): string {
+    return this.#hostLifecycle?.activeInstanceId() ?? this.stateDb.getMachineId();
   }
 
-  async stop(): Promise<void> {
-    this.#stopping = true;
-    this.#started = false;
-    await this.#presence?.stop();
-    this.#presence = undefined;
-    await this.#serialize(() => this.#stopServing());
-    await this.#localRouter?.stop();
-    this.#localRouter = undefined;
-    this.#localRouterDescriptor = undefined;
-    await this.#runtimes?.dispose();
-    await this.#terminals?.closeAll();
-    await this.flush();
-  }
-
-  /** Write the sessions snapshot now. */
-  async flush(): Promise<void> {
-    if (this.#persistTimer !== undefined) {
-      clearTimeout(this.#persistTimer);
-      this.#persistTimer = undefined;
-      this.#persisting = this.#persisting.then(() => this.#persist());
-    }
-    await this.#persisting;
-  }
-
-  // ── Mode and settings ──
-
-  /** The safe switch: stop serving, drop every connection, persist, then serve again under the new policy. */
-  switchMode(mode: DeviceMode): Promise<void> {
-    return this.#serialize(async () => {
-      if (mode !== "normal" && mode !== "encrypted") throw new TypeError(`unknown mode ${String(mode)}`);
-      const gate = this.gate;
-      const current = this.#settings?.mode;
-      if (mode === gate.mode && mode === current) return;
-      if (mode === "encrypted") gate.mode = "encrypted"; // fail closed before anything else
-      await this.#stopServing();
-      gate.mode = mode;
-      this.#settings = await this.state.updateSettings({ mode });
-      this.#logger.info(`device mode is now ${mode}`);
-      this.#presence?.reportNow();
-      if (this.#started && !this.#stopping) await this.#serveAll();
-      try {
-        this.options.onModeChanged?.(mode);
-      } catch {
-        // Listener problems are theirs.
-      }
-    });
-  }
-
-  /**
-   * Persist a settings change. A mode change goes through `switchMode`; with `deferModeSwitch` (an RPC asking) it
-   * runs right after the current call answered, since the switch drops the connection the call came on.
-   */
-  async updateSettings(patch: Partial<ConnectorSettings>, options: { deferModeSwitch?: boolean } = {}): Promise<ConnectorSettings> {
-    await this.init();
-    const { mode, ...rest } = patch;
-    if (Object.keys(rest).length > 0) {
-      this.#settings = await this.state.updateSettings(rest);
-      this.#applySettings(this.#settings);
-    }
-    if (mode !== undefined && mode !== this.gate.mode) {
-      if (options.deferModeSwitch) {
-        if (mode === "encrypted") this.gate.mode = "encrypted"; // fail closed now; the switch finishes the job
-        setTimeout(() => {
-          this.switchMode(mode).catch((error: unknown) => this.#logger.error(`mode switch failed: ${String(error)}`));
-        }, 50).unref();
-        return { ...this.settings, mode };
-      }
-      await this.switchMode(mode);
-    }
-    return this.settings;
-  }
-
-  async setAllowMcp(allow: boolean): Promise<ConnectorSettings> {
-    return this.updateSettings({ allow_mcp: allow });
-  }
-
-  async rename(name: string): Promise<void> {
-    const trimmed = name.trim();
-    if (!trimmed) throw new TypeError("a device name cannot be empty");
-    await this.updateSettings({ device_name: trimmed.slice(0, 128) });
-  }
-
-  // ── Agents ──
-
-  /** Every agent of this device, turned-off ones included, with its settings and running processes and turns. */
-  agents(): AgentStatus[] {
-    const sessions = this.sessionsService;
-    return this.runtimes.agents().map((agent) => ({ ...agent, busy: sessions.busyCount(agent.id) }));
-  }
-
-  /**
-   * Change an agent (see `AgentUpdate`): saved in `agents.json` (0600) first, then applied to agent processes
-   * started from now on. The values of its environment variables are never logged or sent anywhere.
-   */
-  async updateAgent(id: string, update: AgentUpdate): Promise<AgentStatus> {
-    await this.init();
-    const wasEnabled = !this.runtimes.isDisabled(id);
-    const agent = await this.runtimes.updateAgent(id, update);
-    // Which fields, never their values.
-    const fields: string[] = (["enabled", "command", "args", "env"] as const).filter((field) => update[field] != null);
-    if (update.reset) fields.unshift("reset");
-    this.#logger.info(`agent ${id} updated (${fields.join(", ") || "nothing"})`);
-    // The control plane offers only the agents in presence: tell it now rather than at the next report.
-    if (agent.enabled !== wasEnabled) this.#presence?.reportNow();
-    return { ...agent, busy: this.sessionsService.busyCount(id) };
-  }
-
-  /** Stop an agent's processes; with `force` its running turns are cancelled first (see `SessionsService.stopAgent`). */
-  async stopAgent(id: string, options: { force?: boolean } = {}): Promise<number> {
-    await this.init();
-    const stopped = await this.sessionsService.stopAgent(id, options);
-    this.#logger.info(`agent ${id}: stopped ${stopped} process(es)`);
-    return stopped;
-  }
-
-  // ── Pairing ──
-
-  /** A one-time pairing code to type into a client (`DeviceGate.createPairingCode`). Show it only on this device. */
-  async createPairingCode(ttlMs?: number, hint: PairingHint = {}): Promise<{ code: string; expires_at: string; fingerprint: string }> {
-    await this.init();
-    return this.gate.createPairingCode(ttlMs, hint);
-  }
-
-  /** A one-time pairing link (`aa-pair://v1/…`). Show it only on this device. */
-  async createPairing(ttlMs?: number, hint: PairingHint = {}): Promise<{ uri: string; payload: PairingPayload }> {
-    await this.init();
-    return this.gate.createPairing(ttlMs, hint);
-  }
-
-  listPairedClients(): PairedClientEntry[] {
-    return this.gate.listPairedClients();
-  }
-
-  /** Remove a client: its next handshake fails, and its live streams end now. */
-  revokePairedClient(clientPub: string): boolean {
-    const removed = this.gate.revokePairedClient(clientPub);
-    this.streams.closePeer(clientPub);
-    return removed;
-  }
-
-  /** `DeviceAdmin/close_tunnel_sessions`: end every stream that came through a revoked tunnel. */
-  closeTunnelSessions(tunnelId: string): number {
-    const closed = this.streams.closeTunnel(tunnelId);
-    if (closed > 0) this.#logger.info(`closed ${closed} stream(s) of tunnel ${tunnelId}`);
-    return closed;
-  }
-
-  /** What a normal device reports in presence. */
-  presenceSummary(): PresenceSummary {
-    const store = this.store;
-    const { sessions } = store.list();
-    let pending = 0;
-    let active = 0;
-    for (const summary of sessions) {
-      if (summary.state === "running" || summary.state === "waiting") active++;
-      pending += store.getControl(summary.id).pending.length;
-    }
-    return { runtimes: this.runtimes.list().map((r) => r.id), active_sessions: active, pending_approvals: pending };
-  }
-
-  // ── Serving ──
-
-  /**
-   * Serve on every target. Succeeds once any Router accepts; the others keep being retried in the background, so a
-   * Router that is restarting while the Connector starts gets the device once it is back.
-   */
-  async #serveAll(): Promise<void> {
-    const generation = this.#generation;
-    const targets = this.#targets;
-    const results = await Promise.allSettled(targets.map((target) => this.#serveOne(target, generation)));
-    const failures: unknown[] = [];
-    results.forEach((result, i) => {
-      if (result.status === "fulfilled") return;
-      failures.push(result.reason);
-      const target = targets[i] as RouterTarget;
-      this.#logger.warn(`could not serve on ${target.url}: ${String(result.reason)}`);
-    });
-    if (failures.length < results.length) {
-      results.forEach((result, i) => {
-        if (result.status === "rejected") this.#scheduleRetry(targets[i] as RouterTarget, generation, result.reason);
-      });
-    }
-    // Every target failed: start() throws, so there is nothing to keep retrying.
-    if (failures.length === results.length && results.length > 0) {
-      throw failures[0] instanceof Error ? failures[0] : new Error(String(failures[0]));
-    }
-  }
-
-  #targetKey(target: RouterTarget): string {
-    return target.id ?? target.url;
-  }
-
-  /** Retry one Router with jittered backoff until it accepts, serving stops, or the host stops. */
-  #scheduleRetry(target: RouterTarget, generation: number, lastError: unknown): void {
-    const key = this.#targetKey(target);
-    if (this.#stopping || generation !== this.#generation || this.#retryTimers.has(key)) return;
-    const attempt = (this.#restartAttempts.get(key) ?? 0) + 1;
-    this.#restartAttempts.set(key, attempt);
-    const wait = backoffDelay(attempt, 1000, 60_000);
-    const timer = setTimeout(() => {
-      this.#retryTimers.delete(key);
-      void (async () => {
-        if (this.#stopping || generation !== this.#generation) return;
-        let current = this.#targets.find((t) => this.#targetKey(t) === key) ?? target;
-        if (this.#controlMode && isUnauthenticated(lastError)) {
-          // The token may have expired while the Router was away: take fresh ones from the control plane.
-          const tokens = await this.#fetchTokens();
-          if (this.#stopping || generation !== this.#generation) return;
-          this.#targets = tokens.map(toTarget);
-          this.#presence?.updateTokens(tokens);
-          const fresh = this.#targets.find((t) => this.#targetKey(t) === key);
-          if (fresh === undefined) return; // The control plane no longer lists this Router.
-          current = fresh;
-        }
-        await this.#serveOne(current, generation);
-        this.#restartAttempts.delete(key);
-        this.#logger.info(`serving again on ${current.url}`);
-      })().catch((error: unknown) => {
-        this.#logger.warn(`still cannot serve on ${target.url}: ${String(error)}`);
-        this.#scheduleRetry(target, generation, error);
-      });
-    }, wait);
-    timer.unref();
-    this.#retryTimers.set(key, timer);
-  }
-
-  #cancelRetries(): void {
-    for (const timer of this.#retryTimers.values()) clearTimeout(timer);
-    this.#retryTimers.clear();
-    this.#restartAttempts.clear();
-  }
-
-  async #serveOne(target: RouterTarget, generation = this.#generation): Promise<void> {
-    const services = this.#need(this.#services, "services");
-    const gate = this.gate;
-    const instanceId = this.deviceId;
-    const mesh = new Mesh(new Router(target.url), target.token ? { token: target.token } : {});
-    const onTunnelClosed = (closed: { tunnelId: string }) => {
-      this.streams.closeTunnel(closed.tunnelId);
-    };
-    // Content-free admin: no tunnels, so only direct (control plane) calls reach it.
-    mesh.mount(services.admin, { instanceId, accessLog: false });
-    const business = [services.sessions, services.terminals, services.device];
-    if (gate.mode === "encrypted") {
-      mesh.mount(...business, {
-        ...gate.mountOptions(),
-        instanceId,
-        accessLog: false,
-        acceptTunnels: true,
-        requireE2E: true,
-        requireE2EPeer: true,
-        onTunnelClosed,
-      });
-    } else {
-      // The E2E hooks stay on in normal mode so a client can pair before the device switches to encrypted.
-      mesh.mount(...business, { ...gate.mountOptions(), instanceId, accessLog: false, acceptTunnels: true, onTunnelClosed });
-    }
-    let running: RunningServer;
-    try {
-      running = await mesh.startServing();
-    } catch (error) {
-      await mesh.close().catch(() => undefined);
-      throw error;
-    }
-    if (this.#stopping || generation !== this.#generation) {
-      // Serving stopped (host stop or mode switch) while this Router was connecting: don't serve under a stale policy.
-      await running.close({ drain: false }).catch(() => undefined);
-      await mesh.close().catch(() => undefined);
-      return;
-    }
-    const entry: ServingRouter = { target, mesh, running };
-    this.#serving.push(entry);
-    void running.server.refused.then((error) => this.#onRefused(entry, error));
-    this.#logger.info(`serving ${instanceId} (${gate.mode}) on ${target.url}`);
-  }
-
-  async #stopServing(): Promise<void> {
-    this.#generation++;
-    this.#cancelRetries();
-    const serving = this.#serving;
-    this.#serving = [];
-    // Streams first: a drain would otherwise wait for every watch to end.
-    this.streams.closeAll();
-    await Promise.all(
-      serving.map(async ({ mesh, running }) => {
-        await running.close({ drain: true, drainTimeoutMs: 1000 }).catch(() => undefined);
-        await mesh.close().catch(() => undefined);
-      }),
+  #activeDeviceName(): string {
+    return (
+      this.#hostLifecycle?.activeDeviceName() ??
+      resolveOnlineDeviceName({
+        localDeviceName: this.stateDb.getSettings().deviceName,
+        optionDeviceName: this.options.deviceName,
+      })
     );
   }
 
-  /** Every Router refused the token (expired / revoked): fetch new ones and serve again on that Router. */
-  #onRefused(entry: ServingRouter, error: unknown): void {
-    if (!this.#serving.includes(entry) || this.#stopping) return;
-    this.#logger.warn(`${entry.target.url} refused this device: ${String(error)}`);
-    if (!this.#controlMode) return;
-    const key = this.#targetKey(entry.target);
-    const attempt = (this.#restartAttempts.get(key) ?? 0) + 1;
-    this.#restartAttempts.set(key, attempt);
-    const wait = backoffDelay(attempt, 1000, 60_000);
-    const generation = this.#generation;
-    setTimeout(() => {
-      void this.#serialize(async () => {
-        if (!this.#serving.includes(entry) || this.#stopping) return;
-        this.#serving = this.#serving.filter((e) => e !== entry);
-        await entry.running.close({ drain: false }).catch(() => undefined);
-        await entry.mesh.close().catch(() => undefined);
-        const tokens = await this.#fetchTokens();
-        this.#targets = tokens.map(toTarget);
-        this.#presence?.updateTokens(tokens);
-        const target = this.#targets.find((t) => this.#targetKey(t) === key);
-        if (target === undefined) {
-          // Serving on another Router instead would register the device there twice.
-          this.#logger.warn(`the control plane no longer lists ${entry.target.url}; not serving there`);
-          return;
+  // ── lifecycle ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+  async start(): Promise<ConnectorReadyPayload> {
+    if (this.#started) return this.ready;
+    if (this.#startInFlight) return this.#startInFlight;
+    if (this.#stopRequested) {
+      throw new Error("ConnectorHost was stopped before start completed");
+    }
+    this.#started = true;
+    const checkNotStopped = () => {
+      if (this.#stopRequested) {
+        throw new Error("ConnectorHost was stopped while starting");
+      }
+    };
+    const run = (async (): Promise<ConnectorReadyPayload> => {
+      try {
+        if (!this.options.skipLock) {
+          this.#lock = await ConnectorLock.acquire({
+            dataDir: this.dataDir,
+            mode: this.hostMode,
+            connectorVersion: this.connectorVersion,
+            probeLocalAdmin: probeLocalAdminOverMesh,
+          });
+          checkNotStopped();
         }
-        await this.#serveOne(target, generation);
-        this.#restartAttempts.delete(key);
-      }).catch((err: unknown) => {
-        // The entry is out of `#serving` by now, so hand the Router to the background retry.
-        this.#logger.error(`could not reconnect to ${entry.target.url}: ${String(err)}`);
-        const target = this.#targets.find((t) => this.#targetKey(t) === key) ?? entry.target;
-        this.#scheduleRetry(target, generation, err);
-      });
-    }, wait).unref();
+
+        // 1. Core bus, storage, security, and agent driver/supervisor services
+        this.#hostBus = await this.#ctx.use(ConnectorHostBusService);
+        this.#hostBus.on("status:changed", () => this.#emitStatus());
+
+        this.#storage = await this.#ctx.use(ConnectorStorageService, {
+          dataDir: this.dataDir,
+          hostMode: this.hostMode,
+        });
+        this.#hostLifecycle = await this.#ctx.use(HostLifecycleService, {
+          ...(this.options.deviceName !== undefined ? { optionDeviceName: this.options.deviceName } : {}),
+        });
+        const stateDb = this.#storage.stateDb;
+
+        const serviceFetch =
+          this.options.fetchImpl ??
+          createProxyFetch(() => stateDb.getSettings().serviceProxy);
+        const shouldInstallGlobalProxy =
+          this.options.enableGlobalProxyAgents === true ||
+          (!this.options.fetchImpl && !this.options.buildRemoteMesh);
+        if (shouldInstallGlobalProxy) {
+          this.#releaseGlobalProxyAgents = installGlobalServiceProxyAgents(
+            () => stateDb.getSettings().serviceProxy,
+          );
+        }
+
+        const cloud = this.options.cloudClient ?? new CloudClient({ fetchImpl: serviceFetch });
+
+        this.#security = await this.#ctx.use(ConnectorSecurityService, {
+          ...(this.options.sasOptions ? { sasOptions: this.options.sasOptions } : {}),
+        });
+        await this.#ctx.use(AgentConfigService, {
+          dataDir: this.dataDir,
+          ...(this.options.agentConfigOptions ? { options: this.options.agentConfigOptions } : {}),
+        });
+        await this.#ctx.use(AgentDriverRegistryService);
+        await this.#ctx.use(AgentSupervisorService);
+        await this.#ctx.use(TerminalRuntimeService);
+
+        // 2. Account, remote update, telemetry, previews, hub, and pairing services
+        this.#accountService = await this.#ctx.use(AccountService, {
+          stateDb,
+          cloud,
+          ...(this.options.defaultServerUrl !== undefined
+            ? { defaultServerUrl: this.options.defaultServerUrl }
+            : {}),
+          channelDefaultCloudServerUrl: this.#channelProfile.defaultCloudServerUrl,
+          ...(this.options.deviceName !== undefined ? { optionDeviceName: this.options.deviceName } : {}),
+        });
+
+        await this.#ctx.use(PreviewRuntimeService, {
+          dataDir: this.dataDir,
+          controlApi: cloud.createPreviewControlApi(() => this.#accountService?.cloudCredentials() ?? null),
+          getProxyUrl: async (frpHost, frpPort) => {
+            const cfg = stateDb.getSettings().serviceProxy;
+            const sys =
+              cfg.mode === "system"
+                ? await detectSystemProxy().catch(() => ({
+                    httpUrl: null,
+                    httpsUrl: null,
+                    socksUrl: null,
+                    noProxy: null,
+                    source: "none" as const,
+                  }))
+                : { httpUrl: null, httpsUrl: null, socksUrl: null, noProxy: null, source: "none" as const };
+            return resolveFrpcProxyUrl(cfg, frpHost, frpPort, sys);
+          },
+          ...(this.options.frpcRunner ? { frpcRunner: this.options.frpcRunner } : {}),
+        });
+
+        this.#remoteUpdateService = await this.#ctx.use(HostRemoteUpdateService, {
+          connectorVersion: this.connectorVersion,
+        });
+
+        this.#telemetryService = await this.#ctx.use(TelemetryService, {
+          reporterOptions: {
+            isEnabled: () => stateDb.getSettings().telemetryEnabled,
+            getAnonId: (now) => stateDb.getOrRotateTelemetryAnonId(now),
+            getServerUrl: () => this.#accountService?.activeProfile()?.serverUrl ?? null,
+            getHeartbeatContext: () => {
+              const binding = this.#accountService?.activeProfile()?.binding;
+              const mode = binding
+                ? binding.mode === "encrypted"
+                  ? "encrypted"
+                  : "standard"
+                : "local_only";
+              return {
+                mode,
+                lanEnabled: stateDb.getLanSettings(this.#channelProfile.defaultLanPort).enabled,
+              };
+            },
+            getInstalledAgentIds: () =>
+              this.#hubService?.hub
+                .lastScanEntries()
+                .filter((entry) => entry.installed)
+                .map((entry) => entry.agent_id) ?? [],
+            channel: this.channel,
+            appVersion: this.connectorVersion,
+            fetchImpl: serviceFetch,
+            ...(this.options.telemetryOptions ?? {}),
+          },
+        });
+
+        this.#hubService = await this.#ctx.use(AgentHubService, {
+          dataDir: this.dataDir,
+          ...(this.telemetry ? { telemetry: this.telemetry } : {}),
+          ...(this.options.agentHandlerFactory
+            ? { agentHandlerFactory: this.options.agentHandlerFactory }
+            : {}),
+          ...(this.options.hubOptions ? { hubOptions: this.options.hubOptions } : {}),
+        });
+
+        this.#pairingService = await this.#ctx.use(PairingAndLanPeersService, {
+          defaultLanPort: this.#channelProfile.defaultLanPort,
+          lanMdnsServiceType: this.#channelProfile.lanMdnsServiceType,
+          disableMdns: Boolean(this.options.lanOptions?.disableMdns),
+        });
+
+        // 3. RPC services, LocalMesh, LocalMcp, LAN, and RemoteConnection coordinators
+        await this.#ctx.use(ConnectorRpcServicesService, {
+          dataDir: this.dataDir,
+          connectorVersion: this.connectorVersion,
+          channel: this.channel,
+          ...(this.options.deviceName ? { optionDeviceName: this.options.deviceName } : {}),
+          fetchImpl: serviceFetch,
+          localAdminController: this,
+          deviceAdminController: this,
+        });
+
+        this.#localMeshService = await this.#ctx.use(LocalMeshService, {
+          routerOptions: {
+            dataDir: this.dataDir,
+            ...(this.options.host ? { host: this.options.host } : {}),
+            ...(this.options.port !== undefined ? { port: this.options.port } : {}),
+            ...(this.options.routerBinaryPath ? { binaryPath: this.options.routerBinaryPath } : {}),
+            httpCorsOrigins: this.options.httpCorsOrigins ?? ["app://aa"],
+          },
+          instanceNonce: this.instanceNonce,
+          initialBusinessInstanceId: this.#activeInstanceId(),
+        });
+        checkNotStopped();
+
+        this.#localMcpCoordinator = await this.#ctx.use(LocalMcpCoordinatorService, {
+          dataDir: this.dataDir,
+          connectorVersion: this.connectorVersion,
+          channelProfile: this.#channelProfile,
+          httpCorsOrigins: this.options.httpCorsOrigins ?? ["app://aa"],
+          ...(this.options.mcpPort !== undefined ? { mcpPort: this.options.mcpPort } : {}),
+          ...(this.options.skipLock !== undefined ? { skipLock: this.options.skipLock } : {}),
+          ...(this.options.port !== undefined ? { port: this.options.port } : {}),
+        });
+
+        this.#lanCoordinator = await this.#ctx.use(LanCoordinatorService, {
+          dataDir: this.dataDir,
+          connectorVersion: this.connectorVersion,
+          channelProfile: this.#channelProfile,
+          ...(this.options.routerBinaryPath ? { routerBinaryPath: this.options.routerBinaryPath } : {}),
+          ...(this.options.lanOptions?.disableMdns !== undefined
+            ? { disableMdns: this.options.lanOptions.disableMdns }
+            : {}),
+          ...(this.options.lanOptions?.allowPortFallback !== undefined
+            ? { allowPortFallback: this.options.lanOptions.allowPortFallback }
+            : {}),
+        });
+
+        this.#remoteConnection = await this.#ctx.use(RemoteConnectionService, {
+          connectorVersion: this.connectorVersion,
+          ...(this.options.deviceName !== undefined ? { optionDeviceName: this.options.deviceName } : {}),
+          cloud,
+          ...(this.options.buildRemoteMesh ? { buildRemoteMesh: this.options.buildRemoteMesh } : {}),
+        });
+
+        // 4. Reactive remote plugins (auto-activate whenever `remoteMesh` mounts)
+        await this.#ctx.use(PushDispatcherPlugin, {
+          cooldownMs: this.options.notifyPushCooldownMs ?? DEFAULT_NOTIFY_PUSH_COOLDOWN_MS,
+          timeoutMs: NOTIFY_PUSH_TIMEOUT_MS,
+          getDeviceName: () => this.#activeDeviceName(),
+          log: (level, message) => this.#log(level, message),
+        });
+        await this.#ctx.use(CloudAppearanceSyncPlugin, {
+          stateDb,
+          cloud,
+          getActiveProfile: () => this.#accountService?.activeProfile() ?? null,
+          getDeviceName: () => this.#activeDeviceName(),
+          freshAuth: (profile) => this.#accountService!.freshAuth(profile),
+          log: (level, message) => this.#log(level, message),
+        });
+        if (this.options.enablePresence !== false) {
+          this.#ctx.use(PresencePlugin, {
+            connectorVersion: this.connectorVersion,
+            stateDb,
+            hub: this.#hubService.hub,
+            getMode: (fallback) => this.#accountService?.activeProfile()?.binding?.mode ?? fallback,
+            fetchLatestRouterTokens: () => this.#remoteConnection!.latestRouterTokens(),
+            onRevoked: (profileId) =>
+              this.#remoteConnection!.scheduleHandleRevoked(
+                profileId,
+                this.#remoteConnection!.generation,
+              ),
+            ...(this.options.presenceIntervalMs !== undefined
+              ? { presenceIntervalMs: this.options.presenceIntervalMs }
+              : {}),
+            log: (level, message) => this.#log(level, message),
+          });
+        }
+        this.#ctx.use(RemoteLinkMonitorPlugin, {
+          intervalMs:
+            this.options.remoteLinkMonitorIntervalMs ?? DEFAULT_REMOTE_LINK_MONITOR_INTERVAL_MS,
+          isCurrentlyOnline: () => this.#remoteConnection?.connection === "online",
+          onLinkLost: () => {
+            this.#log("warn", "remote router link lost; waiting for MeshCall reconnect");
+            this.#remoteConnection?.setConnection(
+              "connecting",
+              "Remote router connection interrupted; reconnecting",
+            );
+          },
+          onLinkRestored: () => {
+            this.#log("info", "remote router link restored");
+            this.#remoteConnection?.setConnection("online", null);
+          },
+        });
+
+        // 5. Boot runtime activities & publish local discovery
+        this.#hubService.start();
+        await this.#localMcpCoordinator.syncServer();
+        checkNotStopped();
+        await this.#lanCoordinator.startIfEnabledOnBoot();
+        checkNotStopped();
+
+        const admin = await this.#localMeshService.issueAdminToken(ADMIN_TOKEN_TTL_SECONDS);
+        checkNotStopped();
+        this.#adminToken = admin.token;
+        const tunnel = await this.#localMeshService.router.openLocalTunnel({
+          instanceId: this.#activeInstanceId(),
+          ttlSeconds: LOCAL_TUNNEL_TTL_SECONDS,
+          principal: "desktop",
+        });
+        checkNotStopped();
+        this.#lock?.writeLocalAdminDiscovery({
+          routerUrl: this.#localMeshService.url,
+          httpUrl: this.#localMeshService.httpUrl,
+          adminToken: admin.token,
+        });
+
+        this.#readyPayload = this.#buildReady(tunnel.credential, tunnel.expires_at_unix_ms);
+        this.#log("info", "connector ready", { mode: this.hostMode });
+        this.#telemetryService.start();
+
+        void this.#remoteConnection.maybeAutoConnect();
+        return this.#readyPayload;
+      } catch (error) {
+        this.#stopRequested = true;
+        await this.#doStop().catch(() => undefined);
+        throw error;
+      } finally {
+        this.#startInFlight = null;
+      }
+    })();
+    this.#startInFlight = run;
+    return run;
   }
 
-  async #fetchTokens(): Promise<RouterTokenEntry[]> {
-    const identity = this.identity;
-    const result = await fetchDeviceRouterTokens({
-      controlUrl: this.options.controlUrl ?? identity.control_url,
-      deviceId: identity.device_id,
-      deviceSecret: this.options.deviceSecret ?? identity.device_secret,
-      ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
+  #buildReady(credential: string, expiresAtUnixMs: number): ConnectorReadyPayload {
+    const profile = this.#accountService?.activeProfile() ?? null;
+    return {
+      v: 1,
+      event: "ready",
+      router_url: this.#localMeshService!.url,
+      http_url: this.#localMeshService!.httpUrl,
+      admin_token: this.#adminToken,
+      local_tunnel: {
+        credential,
+        device_id: this.#activeInstanceId(),
+        expires_at: new Date(expiresAtUnixMs).toISOString(),
+      },
+      logged_in: Boolean(profile?.auth),
+      online: this.remoteConnected,
+      mode: profile?.binding?.mode ?? null,
+      e2e_public_key: profile?.binding?.e2ePublicKey ?? null,
+      connector_version: this.connectorVersion,
+      data_dir: this.dataDir,
+    };
+  }
+
+  /** Idempotent graceful teardown via Cordis root Fiber cascade. */
+  stop(): Promise<void> {
+    this.#stopRequested = true;
+    this.#hostLifecycle?.markStopping();
+    this.#stopping ??= (async () => {
+      if (this.#startInFlight) {
+        await this.#startInFlight.catch(() => undefined);
+      }
+      await this.#doStop();
+    })();
+    return this.#stopping;
+  }
+
+  async #doStop(): Promise<void> {
+    if (!this.#started) return;
+    this.#hostLifecycle?.markStopping();
+    const quiet = async (fn: () => unknown) => {
+      try {
+        await fn();
+      } catch {
+        // best-effort teardown
+      }
+    };
+    this.#accountService?.abortLoginWatchers();
+    await quiet(() => this.#remoteConnection?.disconnectInternal());
+    // Let any in-flight state-changing operation settle before services tear down.
+    await quiet(() => this.#hostLifecycle?.drainExclusive());
+    await quiet(() => this.#remoteConnection?.disconnectInternal());
+    // Dispose the Cordis root fiber: cascades in reverse dependency order across all services.
+    await quiet(() => this.#ctx.fiber.dispose());
+    this.#remoteConnection = null;
+    this.#lanCoordinator = null;
+    this.#localMcpCoordinator = null;
+    this.#localMeshService = null;
+    this.#remoteUpdateService = null;
+    this.#pairingService = null;
+    this.#accountService = null;
+    this.#telemetryService = null;
+    this.#hubService = null;
+    this.#security = null;
+    this.#hostLifecycle = null;
+    this.#storage = null;
+    this.#hostBus = null;
+    this.#releaseGlobalProxyAgents?.();
+    this.#releaseGlobalProxyAgents = null;
+    this.#lock?.release();
+    this.#statusListeners.clear();
+  }
+
+  // ── status ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+  #emitStatus(): void {
+    if (this.#statusListeners.size === 0 || !this.#localMeshService) return;
+    const status = this.getStatus();
+    for (const listener of [...this.#statusListeners]) {
+      try {
+        listener(status);
+      } catch {
+        // isolate listeners
+      }
+    }
+  }
+
+  getStatus(): LocalAdminStatus {
+    const profile = this.#accountService?.activeProfile() ?? null;
+    const binding = profile?.binding ?? null;
+    const settings = this.stateDb.getSettings();
+    return {
+      pid: process.pid,
+      instance_nonce: this.instanceNonce,
+      host_mode: this.hostMode,
+      connector_version: this.connectorVersion,
+      data_dir: this.dataDir,
+      started_at: this.#startedAt,
+      router_url: this.#localMeshService!.url,
+      http_url: this.#localMeshService!.httpUrl,
+      logged_in: Boolean(profile?.auth),
+      online: this.remoteConnected,
+      mode: binding?.mode ?? null,
+      needs_enrollment_choice: Boolean(profile?.auth) && !binding,
+      active_profile_id: profile?.profileId ?? null,
+      server_url: profile?.serverUrl ?? null,
+      user: profile?.auth
+        ? {
+            id: profile.userId,
+            ...(profile.auth.user.email ? { email: profile.auth.user.email } : {}),
+            ...(profile.auth.user.name ? { name: profile.auth.user.name } : {}),
+          }
+        : null,
+      device_id: binding?.deviceId ?? null,
+      device_name: this.#activeDeviceName(),
+      device_color: settings.deviceColor,
+      allow_mcp: this.#localMcpCoordinator?.effectiveAllowMcp() ?? false,
+      allow_local_mcp: this.#localMcpCoordinator?.effectiveAllowLocalMcp() ?? false,
+      allow_cloud_mcp: this.#localMcpCoordinator?.effectiveAllowCloudMcp() ?? false,
+      mcp_url: this.#localMcpCoordinator?.url ?? null,
+      e2e_public_key: binding?.e2ePublicKey ?? null,
+      connection: this.#remoteConnection?.connection ?? "offline",
+      last_error: this.#remoteConnection?.lastError ?? null,
+      remote_logout_seq: this.#accountService?.getRemoteLogoutSeq() ?? 0,
+      lan_enabled: this.stateDb.getLanSettings().enabled,
+      lan_running: this.#lanCoordinator?.isRunning ?? false,
+      lan_port: this.#lanCoordinator?.port ?? null,
+      lan_device_id: this.stateDb.getOrCreateLanIdentity().deviceId,
+      telemetry_enabled: settings.telemetryEnabled,
+      telemetry_env_disabled: isTelemetryDisabledByEnv(process.env),
+    } as LocalAdminStatus;
+  }
+
+  subscribeStatus(listener: (status: LocalAdminStatus) => void): () => void {
+    this.#statusListeners.add(listener);
+    return () => {
+      this.#statusListeners.delete(listener);
+    };
+  }
+
+  async shutdown(reason?: string): Promise<void> {
+    if (this.options.onShutdownRequested) {
+      await this.options.onShutdownRequested(reason);
+      return;
+    }
+    await this.stop();
+  }
+
+  // ── LocalAdminController facade (delegating to Cordis services) ────────────────────────────────────────────────
+
+  getAuthStatus(): LocalAdminAuthStatus {
+    return this.#accountService!.getAuthStatus();
+  }
+
+  loginStart(input: { serverUrl?: string; accessLevel: LocalAdminAccessLevel }): Promise<LocalAdminLoginStart> {
+    return this.#accountService!.loginStart(input);
+  }
+
+  loginHandoffStart(input: {
+    serverUrl: string;
+    userId: string;
+    loginToken: string;
+  }): Promise<LocalAdminLoginHandoffStart> {
+    return this.#accountService!.loginHandoffStart(input);
+  }
+
+  loginPoll(): Promise<LocalAdminLoginState> {
+    return this.#accountService!.loginPoll();
+  }
+
+  loginCancel(): Promise<{ cancelled: boolean }> {
+    return this.#accountService!.loginCancel();
+  }
+
+  watchLogin(signal: AbortSignal): AsyncIterable<LocalAdminLoginState> {
+    return this.#accountService!.watchLogin(signal);
+  }
+
+  getAccessToken(input: { minValiditySeconds?: number }): Promise<LocalAdminAccessToken> {
+    return this.#accountService!.getAccessToken(input);
+  }
+
+  logout(input: { unbind: boolean }): Promise<{ loggedOut: boolean; unbound: boolean }> {
+    return this.#accountService!.logout(input);
+  }
+
+  goOnline(input: { mode?: DeviceMode }): Promise<void> {
+    return this.#remoteConnection!.goOnline(input);
+  }
+
+  goOffline(): Promise<void> {
+    return this.#remoteConnection!.goOffline();
+  }
+
+  switchMode(mode: DeviceMode): Promise<void> {
+    return this.#remoteConnection!.switchMode(mode);
+  }
+
+  setMcp(allow: boolean): Promise<boolean> {
+    return this.#localMcpCoordinator!.setMcp(allow);
+  }
+
+  setMcpPolicy(input: {
+    allowLocalMcp?: boolean;
+    allowCloudMcp?: boolean;
+  }): Promise<{ allowMcp: boolean; allowLocalMcp: boolean; allowCloudMcp: boolean }> {
+    return this.#localMcpCoordinator!.setMcpPolicy(input);
+  }
+
+  getLocalMcpConfig(): Promise<LocalAdminLocalMcpConfig> {
+    return this.#localMcpCoordinator!.getLocalMcpConfig();
+  }
+
+  rotateLocalMcpToken(): Promise<LocalAdminLocalMcpConfig> {
+    return this.#localMcpCoordinator!.rotateLocalMcpToken();
+  }
+
+  getServiceProxy(): ProxyConfig {
+    return this.stateDb.getSettings().serviceProxy;
+  }
+
+  async setServiceProxy(input: ProxyConfig): Promise<ProxyConfig> {
+    return this.#exclusive(async () => {
+      const prev = this.stateDb.getSettings().serviceProxy;
+      const changed =
+        prev.mode !== input.mode || prev.url !== input.url || prev.noProxy !== input.noProxy;
+      const saved = this.stateDb.updateSettings({ serviceProxy: input }, { markCloudSync: false }).serviceProxy;
+      clearSystemProxyCache();
+      if (changed) {
+        this.#log("info", "service proxy updated", {
+          mode: saved.mode,
+          url: redactProxyUrl(saved.url),
+          no_proxy: saved.noProxy,
+        });
+        await this.#remoteConnection?.reconnectForProxyChange();
+      }
+      this.#hostBus?.emit("status:changed");
+      return saved;
     });
-    return result.tokens;
   }
 
-  // ── Internals ──
-
-  #applySettings(settings: ConnectorSettings): void {
-    const gate = this.gate;
-    gate.allowMcp = settings.allow_mcp;
-    gate.requirePairingConfirm = settings.require_pairing_confirm;
-    this.store.device.name = settings.device_name;
+  openLocalTunnel(input: LocalAdminLocalClientOptions): Promise<LocalAdminLocalTunnel> {
+    return this.#localMeshService!.openLocalTunnel(this.#activeInstanceId(), input);
   }
 
-  #onPush(event: PushEvent): void {
-    try {
-      this.options.onPushEvent?.(event);
-    } catch {
-      // Best effort.
+  issueLocalToken(input: LocalAdminLocalClientOptions): Promise<LocalAdminLocalToken> {
+    return this.#localMeshService!.issueLocalToken(input);
+  }
+
+  listPairings(includeTerminal: boolean): SasPairingView[] {
+    return this.#pairingService!.listPairings(includeTerminal);
+  }
+
+  watchPairings(listener: SasPairingListener): () => void {
+    return this.#pairingService!.watchPairings(listener);
+  }
+
+  resolvePairing(input: { pairingId: string; decision: SasPairingDecision; expectedSasCode?: string }): SasPairingResolveResult {
+    return this.#pairingService!.resolvePairing(input);
+  }
+
+  listClients(): { profileId: string | null; clients: PairedClientRecord[] } {
+    return this.#pairingService!.listClients();
+  }
+
+  addClient(input: { clientPubKey: string; clientLabel: string; platform?: string }): PairedClientRecord {
+    return this.#pairingService!.addClient(input);
+  }
+
+  revokeClient(clientPubKey: string): boolean {
+    return this.#pairingService!.revokeClient(clientPubKey);
+  }
+
+  async clearCache(): Promise<void> {
+    this.cacheDb.clearAll();
+    this.#log("info", "cache cleared");
+  }
+
+  async setTelemetry(enabled: boolean): Promise<{ telemetryEnabled: boolean; telemetryEnvDisabled: boolean }> {
+    return this.#exclusive(async () => {
+      const updated = this.stateDb.updateSettings({ telemetryEnabled: enabled }, { markCloudSync: false });
+      const envDisabled = isTelemetryDisabledByEnv(process.env);
+      this.#hostBus?.emit("settings:changed", {
+        telemetryEnabledChanged: true,
+        skipCloudAppearanceSync: true,
+      });
+      this.#hostBus?.emit("device:settings_changed");
+      this.#hostBus?.emit("status:changed");
+      return {
+        telemetryEnabled: updated.telemetryEnabled,
+        telemetryEnvDisabled: envDisabled,
+      };
+    });
+  }
+
+  getLanStatus(): LanStatus {
+    return this.#lanCoordinator!.getLanStatus();
+  }
+
+  updateLanSettings(patch: {
+    enabled?: boolean;
+    port?: number;
+    bindMode?: LanBindMode;
+    selectedInterfaces?: string[];
+    customEndpoints?: string[];
+    mdnsEnabled?: boolean;
+    allowJumpRelay?: boolean;
+    allowBeingRelayed?: boolean;
+  }): Promise<LanStatus> {
+    return this.#lanCoordinator!.updateLanSettings(patch);
+  }
+
+  createLanPairingQr(ttlSeconds?: number): LanPairingQrResult {
+    return this.#lanCoordinator!.createPairingQr(ttlSeconds);
+  }
+
+  listLanPairedClients(): LanPairedClientInfo[] {
+    return this.#pairingService!.listLanPairedClients();
+  }
+
+  updateLanPairedClient(input: {
+    clientPubKey: string;
+    allowRelayThrough?: boolean;
+    clientLabel?: string;
+  }): LanPairedClientInfo {
+    return this.#pairingService!.updateLanPairedClient(input);
+  }
+
+  revokeLanPairedClient(clientPubKey: string): boolean {
+    return this.#pairingService!.revokeLanPairedClient(clientPubKey);
+  }
+
+  discoverLanDevices(input: {
+    timeoutMs?: number;
+    knownDeviceIds?: string[];
+  }): Promise<LanDiscoveredDevice[]> {
+    return this.#pairingService!.discoverLanDevices(input);
+  }
+
+  probeLanEndpoints(input: {
+    endpoints: string[];
+    expectedDeviceId?: string;
+    expectedE2EPublicKey?: string;
+  }): Promise<{
+    reachable: boolean;
+    endpoint: string | null;
+    hello: LanHelloPayload | null;
+    latency_ms: number | null;
+    error: string | null;
+  }> {
+    return this.#pairingService!.probeLanEndpoints(input);
+  }
+
+  startLanPeerPairing(input: {
+    uri?: string;
+    endpoints?: string[];
+    clientLabel?: string;
+    allowRelay?: boolean;
+    knownDeviceIds?: string[];
+  }): Promise<StartLanPeerPairingResult> {
+    return this.#pairingService!.startLanPeerPairing(input);
+  }
+
+  pollLanPeerPairing(pairingId: string): Promise<PollLanPeerPairingResult> {
+    return this.#pairingService!.pollLanPeerPairing(pairingId);
+  }
+
+  cancelLanPeerPairing(pairingId: string): boolean {
+    return this.#pairingService!.cancelLanPeerPairing(pairingId);
+  }
+
+  listLanPeers(): LanPeerInfo[] {
+    return this.#pairingService!.listLanPeers();
+  }
+
+  updateLanPeer(input: {
+    peerDeviceId: string;
+    allowRelay?: boolean;
+    pinnedEndpoint?: string | null;
+    customEndpoints?: string[];
+    name?: string;
+  }): LanPeerInfo {
+    return this.#pairingService!.updateLanPeer(input);
+  }
+
+  removeLanPeer(peerDeviceId: string): Promise<boolean> {
+    return this.#pairingService!.removeLanPeer(peerDeviceId);
+  }
+
+  reconnectLanPeer(peerDeviceId: string): Promise<LanPeerInfo> {
+    return this.#pairingService!.reconnectLanPeer(peerDeviceId);
+  }
+
+  getHostUpdateState(): DeviceRemoteUpdateState {
+    return this.#remoteUpdateService!.getState();
+  }
+
+  reportHostUpdateState(state: DeviceRemoteUpdateState): DeviceRemoteUpdateState {
+    return this.#remoteUpdateService!.reportState(state);
+  }
+
+  watchHostUpdateCommands(listener: (command: LocalAdminHostUpdateCommand) => void): () => void {
+    return this.#remoteUpdateService!.watchCommands(listener);
+  }
+
+  // ── DeviceAdminController facade ───────────────────────────────────────────────────────────────────────────────
+
+  getActiveProfile(): DeviceAdminProfile | null {
+    const profile = this.#accountService?.activeProfile();
+    const binding = profile?.binding;
+    if (!profile || !binding) return null;
+    return {
+      profileId: profile.profileId,
+      deviceId: binding.deviceId,
+      deviceName: this.#activeDeviceName(),
+      mode: binding.mode,
+      devicePublicKey: binding.e2ePublicKey,
+    };
+  }
+
+  async renameDevice(deviceName: string): Promise<void> {
+    await this.#exclusive(async () => {
+      const trimmed = deviceName.trim();
+      if (!trimmed) return;
+      this.stateDb.updateSettings({ deviceName: trimmed }, { markCloudSync: false });
+      this.stateDb.clearPendingCloudAppearanceSync({ name: true });
+      const profile = this.#accountService?.activeProfile();
+      if (profile?.binding && profile.binding.deviceName !== trimmed) {
+        this.stateDb.upsertProfileBinding(profile.profileId, profile.serverUrl, profile.userId, {
+          ...profile.binding,
+          deviceName: trimmed,
+        });
+      }
+      this.#hostBus?.emit("settings:changed", {
+        deviceNameChanged: true,
+        skipCloudAppearanceSync: true,
+      });
+      this.#hostBus?.emit("device:settings_changed");
+      this.#hostBus?.emit("status:changed");
+    });
+  }
+
+  async setDeviceColor(deviceColor: string | null): Promise<void> {
+    await this.#exclusive(async () => {
+      this.stateDb.updateSettings({ deviceColor }, { markCloudSync: false });
+      this.stateDb.clearPendingCloudAppearanceSync({ color: true });
+      this.#hostBus?.emit("settings:changed", {
+        deviceColorChanged: true,
+        skipCloudAppearanceSync: true,
+      });
+      this.#hostBus?.emit("device:settings_changed");
+      this.#hostBus?.emit("status:changed");
+    });
+  }
+
+  forceLogout(reason?: string): void {
+    this.#remoteConnection?.forceLogout(reason);
+  }
+
+  closeTunnelSessions(input: CloseTunnelSessionsInput): number {
+    const profile = this.#accountService?.activeProfile();
+    if (!profile) return 0;
+    let closed = 0;
+    if (input.tunnelId) {
+      closed += this.gate.closeTunnel(input.tunnelId, input.reason);
     }
-    void this.#presence?.notifyPush(event).catch((error: unknown) => this.#logger.warn(`push failed: ${String(error)}`));
-  }
-
-  #schedulePersist(): void {
-    if (this.#persistTimer !== undefined) return;
-    this.#persistTimer = setTimeout(() => {
-      this.#persistTimer = undefined;
-      this.#persisting = this.#persisting.then(() => this.#persist());
-    }, 300);
-    this.#persistTimer.unref();
-  }
-
-  async #persist(): Promise<void> {
-    const store = this.#store;
-    if (store === undefined) return;
-    try {
-      await this.state.saveSessionsSnapshot(store.exportSnapshot().sessions);
-    } catch (error) {
-      this.#logger.error(`could not save sessions: ${String(error)}`);
+    if (input.clientPubKey) {
+      closed += this.gate.closePeerSessions(profile.profileId, input.clientPubKey);
     }
+    if (!input.tunnelId && !input.clientPubKey) {
+      closed += this.gate.closePeerSessions(profile.profileId);
+      closed += this.gate.closeAllTunnels(input.reason);
+    }
+    return closed;
   }
 
-  #serialize<T>(run: () => Promise<T>): Promise<T> {
-    const next = this.#lifecycle.then(run, run);
-    this.#lifecycle = next.catch(() => undefined);
-    return next;
+  revokeCollaboratorClients(input: RevokeCollaboratorClientsInput): RevokeCollaboratorClientsResult {
+    const profile = this.#accountService?.activeProfile();
+    if (!profile) {
+      return { revokedClients: 0, closedSessions: 0 };
+    }
+    const res = this.gate.revokeCollaboratorClients(profile.profileId, input);
+    if (res.revokedClients > 0) {
+      this.#hostBus?.emit("device:paired_clients_changed");
+    }
+    return res;
   }
 
-  #need<T>(value: T | undefined, what: string): T {
-    if (value === undefined) throw new Error(`ConnectorHost is not initialized (${what}); call init() or start() first`);
-    return value;
+  checkUpdate(): DeviceUpdateInfo {
+    return {
+      current_version: this.connectorVersion,
+      latest_version: null,
+      update_available: false,
+      checked_at: new Date().toISOString(),
+      release_url: null,
+    };
   }
 }
 
-function toTarget(entry: RouterTokenEntry): RouterTarget {
-  return { id: entry.router_id, url: entry.router_url, token: entry.token };
-}
+export { CloudHttpError, readLocalAdminDiscovery };
+export type { RouterCredentials };
+export const CONNECTOR_BUSINESS_SERVICES = [...BUSINESS_SERVICES];
+export { AAP_MESHCALL_AGENTS_SERVICE, AAP_MESHCALL_SESSIONS_SERVICE };

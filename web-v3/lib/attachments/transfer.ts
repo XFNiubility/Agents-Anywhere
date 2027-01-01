@@ -1,11 +1,12 @@
 // Sending files to a work device (docs/v3/client-experience-proposal.md §3.2), framework-free:
 //
-//   ≤ the device's RPC cap (settings.max_rpc_file_bytes, 8 MiB by default)  → aa.v3.Device/save_attachment, bytes in
+//   ≤ the device's RPC cap (settings.max_rpc_file_bytes, 10 MiB by default) → aa.v3.Device/save_attachment, bytes in
 //                                                                              the RPC (base64), with session_id so the
 //                                                                              device files it under the conversation.
 //   > the cap                                                               → Cloud Drive: POST /drive/uploads
-//                                                                              (presigned PUT straight to storage),
-//                                                                              /drive/files/{id}/complete, then
+//                                                                              (presigned PUT straight to storage,
+//                                                                              streamed directly from File with 4 MiB
+//                                                                              incremental SHA-256), /complete, then
 //                                                                              aa.v3.Device/fetch_drive_file and the
 //                                                                              device downloads it itself.
 //   encrypted device, > the cap                                             → same, but the bytes are AES-256-GCM
@@ -14,16 +15,37 @@
 //
 // Limits are checked when the file is picked (planTransfer), not after a failed upload.
 
-import type { DriveQuotaView, DriveFileView, PresignedHttpTarget } from "@/lib/types/v3"
+import { sha256HexOfBlob, sha256HexOfBytes } from "@/lib/crypto/sha256"
+import { requireSubtleCrypto } from "@/lib/crypto/webcrypto"
+import { createThrottledDriveProgressReporter } from "@/lib/drive/progress-reporter"
+import { isMethodNotFound } from "@/lib/errors/rpc-error"
+import type {
+  DriveFileView,
+  DriveQuotaView,
+  DriveTransferProgressPhase,
+  DriveTransferSourceKind,
+  PresignedHttpTarget,
+} from "@/lib/types/v3"
 
-export const DEFAULT_RPC_MAX_BYTES = 8 * 1024 * 1024
+export const DEFAULT_RPC_MAX_BYTES = 10 * 1024 * 1024
 export const MAX_ATTACHMENTS = 10
+export const AES_GCM_TAG_BYTES = 16
+
+/** Bounded RPC deadline for device-side Cloud Drive fetch/push (2 min min, +2s/MiB, 30 min max). */
+export function computeDeviceDriveTimeoutMs(sizeBytes: number): number {
+  const mib = Math.max(0, Math.ceil(sizeBytes / (1024 * 1024)))
+  return Math.max(120_000, Math.min(1_800_000, 120_000 + mib * 2_000))
+}
 
 export interface AttachmentRef {
   path: string
   name: string
   mime: string
   size: number
+  /** True when referring directly to an existing file or folder on the device (`file_ref`), not an uploaded copy. */
+  isFileRef?: boolean
+  /** True when this `file_ref` points to a local directory rather than a regular file. */
+  isDirectory?: boolean
 }
 
 export type TransferRoute =
@@ -32,13 +54,15 @@ export type TransferRoute =
   | { kind: "reject"; reason: "drive_disabled" | "too_large" | "quota" | "empty"; limit?: number }
 
 export interface TransferLimits {
-  /** The device's per-RPC cap (Device/get_settings). */
+  /** The device's per-RPC cap (Device/get_info.max_rpc_file_bytes). */
   rpcMaxBytes?: number | null
   /** The account's drive quota (GET /drive/quota); null when unknown or unreachable. */
   quota?: DriveQuotaView | null
+  /** True when targeting an E2EE device (adds 16-byte AES-GCM authentication tag overhead on Drive uploads). */
+  encrypted?: boolean
 }
 
-/** The RPC cap that applies: the device's own setting, else the control plane's hint, else 8 MiB. */
+/** The RPC cap that applies: the device's own setting, else the control plane's hint, else 10 MiB. */
 export function rpcCap(limits: TransferLimits): number {
   return limits.rpcMaxBytes ?? limits.quota?.rpc_direct_max_bytes ?? DEFAULT_RPC_MAX_BYTES
 }
@@ -50,32 +74,47 @@ export function planTransfer(size: number, limits: TransferLimits): TransferRout
   if (size <= cap) return { kind: "rpc" }
   const q = limits.quota
   if (!q || !q.enabled) return { kind: "reject", reason: "drive_disabled", limit: cap }
-  if (q.max_file_bytes != null && size > q.max_file_bytes) {
+  const driveSize = limits.encrypted ? size + AES_GCM_TAG_BYTES : size
+  if (q.max_file_bytes != null && driveSize > q.max_file_bytes) {
     return { kind: "reject", reason: "too_large", limit: q.max_file_bytes }
   }
-  if (q.remaining_bytes != null && size > q.remaining_bytes) {
+  if (q.remaining_bytes != null && driveSize > q.remaining_bytes) {
     return { kind: "reject", reason: "quota", limit: q.remaining_bytes }
   }
   return { kind: "drive" }
 }
 
+export interface TransferRpcOptions {
+  timeoutMs?: number
+  signal?: AbortSignal
+}
+
 /** What the transfer needs from the device tunnel and the control plane. */
 export interface TransferPorts {
-  saveAttachment: (payload: {
-    session_id: string
-    name: string
-    base64: string
-    mime?: string
-  }) => Promise<{ path: string; name: string; mime: string; size: number }>
-  fetchDriveFile: (payload: {
-    session_id: string
-    file_id: string
-    name: string
-    mime?: string
-    sha256?: string
-    file_key?: string
-  }) => Promise<{ path: string; name: string; mime: string; size: number }>
-  createUpload: (payload: {
+  saveAttachment: (
+    payload: {
+      session_id: string
+      name: string
+      base64: string
+      mime?: string
+      cwd?: string
+    },
+    options?: TransferRpcOptions
+  ) => Promise<{ path: string; name: string; mime: string; size: number }>
+  fetchDriveFile: (
+    payload: {
+      session_id: string
+      file_id: string
+      name: string
+      mime?: string
+      sha256?: string
+      file_key?: string
+      download_url?: string
+      iv_base64url?: string
+    },
+    options?: TransferRpcOptions
+  ) => Promise<{ path: string; name: string; mime: string; size: number }>
+  createUpload?: (payload: {
     purpose: "transfer"
     size_bytes: number
     sha256: string
@@ -84,10 +123,23 @@ export interface TransferPorts {
     mime_type?: string | null
     encryption_mode: "none" | "ephemeral_key"
     encryption_nonce?: string | null
+    source_kind?: DriveTransferSourceKind | null
+    source_device_id?: string | null
+    source_device_name?: string | null
   }) => Promise<{ file: DriveFileView; upload: PresignedHttpTarget }>
-  completeUpload: (fileId: string, etag: string | null) => Promise<DriveFileView>
+  reportProgress?: (
+    fileId: string,
+    payload: {
+      phase?: DriveTransferProgressPhase
+      transferred_bytes: number
+      total_bytes?: number
+      bytes_per_second?: number | null
+    }
+  ) => Promise<unknown>
+  completeUpload?: (fileId: string, etag: string | null) => Promise<DriveFileView>
+  createDownload?: (fileId: string) => Promise<{ file: DriveFileView; download: PresignedHttpTarget }>
   /** Removes a drive object the device never took (best effort; otherwise it waits for its TTL). */
-  deleteUpload?: (fileId: string) => Promise<unknown>
+  deleteUpload?: (fileId: string, opts?: { reason?: "cancelled" | "failed"; error?: string }) => Promise<unknown>
 }
 
 export type TransferPhase = "reading" | "uploading" | "saving"
@@ -111,8 +163,7 @@ export class TransferError extends Error {
 
 /** A device that does not know the method yet (older Connector): MeshCall `method_not_found` / `unimplemented`. */
 export function isUnimplemented(err: unknown): boolean {
-  const code = (err as { code?: unknown } | null)?.code
-  return code === "method_not_found" || code === "unimplemented"
+  return isMethodNotFound(err)
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -125,14 +176,13 @@ export function bytesToBase64(bytes: Uint8Array): string {
 }
 
 export async function sha256HexOf(bytes: Uint8Array): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource)
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("")
+  return sha256HexOfBytes(bytes)
 }
 
-/** A PUT to a presigned target with upload progress (fetch has none for request bodies). */
+/** A PUT to a presigned target with upload progress (fetch has none for request bodies). Accepts Blob/File directly for zero-copy streaming. */
 export function putWithProgress(
   target: PresignedHttpTarget,
-  body: Uint8Array,
+  body: Uint8Array | Blob,
   onProgress: (sent: number) => void,
   signal?: AbortSignal
 ): Promise<{ etag: string | null }> {
@@ -170,10 +220,11 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
  * `encryption_nonce`, the key only to the device through the E2EE tunnel; both base64url without padding.
  */
 async function encryptForDevice(plain: Uint8Array): Promise<{ data: Uint8Array; key: string; nonce: string }> {
+  const subtle = requireSubtleCrypto("Encrypted device file transfer")
   const raw = crypto.getRandomValues(new Uint8Array(32))
   const nonce = crypto.getRandomValues(new Uint8Array(12))
-  const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt"])
-  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, plain as BufferSource))
+  const key = await subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt"])
+  const sealed = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, plain as BufferSource))
   return { data: sealed, key: bytesToBase64Url(raw), nonce: bytesToBase64Url(nonce) }
 }
 
@@ -186,13 +237,14 @@ export async function transferAttachment(
   opts: {
     route: Exclude<TransferRoute, { kind: "reject" }>
     sessionId: string
+    cwd?: string
     encrypted: boolean
     ports: TransferPorts
     onProgress?: (p: TransferProgress) => void
     signal?: AbortSignal
   }
 ): Promise<AttachmentRef> {
-  const { route, sessionId, ports, onProgress, signal } = opts
+  const { route, sessionId, cwd, ports, onProgress, signal } = opts
   const mime = file.type || "application/octet-stream"
   const total = file.size
   const check = () => {
@@ -200,66 +252,129 @@ export async function transferAttachment(
   }
 
   onProgress?.({ phase: "reading", sent: 0, total })
-  const bytes = new Uint8Array(await file.arrayBuffer())
-  check()
 
   if (route.kind === "rpc") {
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    check()
     onProgress?.({ phase: "saving", sent: 0, total })
     try {
-      const saved = await ports.saveAttachment({
-        session_id: sessionId,
-        name: file.name,
-        base64: bytesToBase64(bytes),
-        mime,
-      })
+      const saved = await ports.saveAttachment(
+        {
+          session_id: sessionId,
+          name: file.name,
+          base64: bytesToBase64(bytes),
+          mime,
+          ...(cwd ? { cwd } : {}),
+        },
+        { timeoutMs: 60_000, signal }
+      )
       onProgress?.({ phase: "saving", sent: total, total })
       return { path: saved.path, name: saved.name, mime: saved.mime || mime, size: saved.size }
     } catch (err) {
+      if (signal?.aborted) throw new TransferError("aborted", "Upload cancelled")
       throw new TransferError("device_error", err instanceof Error ? err.message : String(err))
     }
   }
 
-  const sealed = opts.encrypted ? await encryptForDevice(bytes) : null
-  const body = sealed?.data ?? bytes
-  const sha256 = await sha256HexOf(body)
+  if (!ports.createUpload || !ports.completeUpload) {
+    throw new TransferError("upload_failed", "Cloud Drive is unavailable while offline.")
+  }
+
+  let sealed: { data: Uint8Array; key: string; nonce: string } | null = null
+  let uploadBody: Uint8Array | Blob
+  let uploadSize: number
+  let sha256: string
+
+  if (opts.encrypted) {
+    requireSubtleCrypto("Encrypted device file transfer")
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    check()
+    sealed = await encryptForDevice(bytes)
+    uploadBody = sealed.data
+    uploadSize = sealed.data.byteLength
+    sha256 = await sha256HexOf(sealed.data)
+    onProgress?.({ phase: "reading", sent: total, total })
+  } else {
+    // Stream SHA-256 in 4 MiB slices and pass the native File straight to XHR so 1–2 GiB uploads never buffer in JS RAM.
+    sha256 = await sha256HexOfBlob(file, {
+      signal,
+      onProgress: (hashed) => onProgress?.({ phase: "reading", sent: Math.min(total, hashed), total }),
+      onAbort: () => new TransferError("aborted", "Upload cancelled"),
+    })
+    uploadBody = file
+    uploadSize = total
+  }
   check()
+
   const created = await ports.createUpload({
     purpose: "transfer",
-    size_bytes: body.byteLength,
+    size_bytes: uploadSize,
     sha256,
     ...(sealed ? {} : { filename: file.name, mime_type: mime }),
     encryption_mode: sealed ? "ephemeral_key" : "none",
     encryption_nonce: sealed?.nonce ?? null,
+    source_kind: "attachment",
   })
   // Whatever fails from here on leaves an object the device never took: remove it rather than let it hold quota.
-  const discard = () => void ports.deleteUpload?.(created.file.id)?.catch(() => undefined)
+  const discard = (err?: unknown) => {
+    const aborted =
+      Boolean(signal?.aborted) || (err instanceof TransferError && err.code === "aborted")
+    const reason: "cancelled" | "failed" = aborted ? "cancelled" : "failed"
+    const message = !aborted && err instanceof Error ? err.message : undefined
+    void ports.deleteUpload?.(created.file.id, { reason, ...(message ? { error: message } : {}) })?.catch(() => undefined)
+  }
+  const progressReporter = ports.reportProgress
+    ? createThrottledDriveProgressReporter({
+        totalBytes: uploadSize,
+        signal,
+        send: (payload) => ports.reportProgress!(created.file.id, payload),
+      })
+    : null
   onProgress?.({ phase: "uploading", sent: 0, total })
+  let downloadUrl: string | undefined
   try {
     const put = await putWithProgress(
       created.upload,
-      body,
-      (sent) => onProgress?.({ phase: "uploading", sent: Math.min(total, sent), total }),
+      uploadBody,
+      (sent) => {
+        onProgress?.({ phase: "uploading", sent: Math.min(total, sent), total })
+        progressReporter?.report(sent, "uploading")
+      },
       signal
     )
+    progressReporter?.stop()
     check()
     await ports.completeUpload(created.file.id, put.etag)
+    if (ports.createDownload) {
+      const dl = await ports.createDownload(created.file.id)
+      downloadUrl = dl.download.url
+    }
   } catch (err) {
-    discard()
+    progressReporter?.stop()
+    discard(err)
     throw err
   }
   onProgress?.({ phase: "saving", sent: 0, total })
   try {
-    const saved = await ports.fetchDriveFile({
-      session_id: sessionId,
-      file_id: created.file.id,
-      name: file.name,
-      mime,
-      sha256,
-      ...(sealed ? { file_key: sealed.key } : {}),
-    })
+    const saved = await ports.fetchDriveFile(
+      {
+        session_id: sessionId,
+        file_id: created.file.id,
+        name: file.name,
+        mime,
+        sha256,
+        ...(downloadUrl ? { download_url: downloadUrl } : {}),
+        ...(sealed ? { file_key: sealed.key, iv_base64url: sealed.nonce } : {}),
+      },
+      {
+        timeoutMs: computeDeviceDriveTimeoutMs(uploadSize),
+        signal,
+      }
+    )
     return { path: saved.path, name: saved.name, mime: saved.mime || mime, size: saved.size }
   } catch (err) {
     discard()
+    if (signal?.aborted) throw new TransferError("aborted", "Upload cancelled")
     if (isUnimplemented(err)) {
       throw new TransferError("unimplemented", "This device's Connector cannot receive large files yet")
     }

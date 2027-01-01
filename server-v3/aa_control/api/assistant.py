@@ -12,20 +12,27 @@ from aa_control.api.deps import (
     current_own_session_user,
     current_user,
     get_assistant_service,
+    require_full_user,
 )
 from aa_control.core.models import (
     AssistantConversationDetail,
     AssistantConversationMeta,
     AssistantEncryptionStatusResponse,
+    AssistantTokensBalanceView,
+    AssistantTokensDevicePollView,
+    AssistantTokensDeviceStartView,
     AssistantTokensView,
     DeleteAssistantTokensResponse,
     ListAssistantConversationsResponse,
     OkResponse,
+    PollAssistantTokensDeviceRequest,
     PutAssistantConversationRequest,
     PutAssistantKeyEnvelopeRequest,
     PutAssistantTokensRequest,
     ResetAssistantEncryptionRequest,
     ResetAssistantEncryptionResponse,
+    StartAssistantTokensDeviceRequest,
+    TokensModelOverrides,
     UserView,
 )
 from aa_control.services.assistant_service import AssistantService
@@ -36,7 +43,7 @@ _NO_STORE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 
 # ---------------------------------------------------------------------------
-# 1. Whole-conversation sync
+# 1. Whole-conversation sync (allowed for both `device` and `full` tokens)
 # ---------------------------------------------------------------------------
 
 
@@ -104,10 +111,12 @@ async def stream_assistant_events(
         async with assistant.open_events(user.id) as sub:
             yield ": connected\n\n"
             last_activity = time.monotonic()
-            while True:
+            while not sub.closed:
                 if await request.is_disconnected():
                     break
                 ev = await sub.next_event(timeout=poll_timeout)
+                if sub.closed:
+                    break
                 if ev is not None:
                     data = json.dumps(ev.payload, ensure_ascii=False, separators=(",", ":"))
                     yield f"event: {ev.event}\ndata: {data}\n\n"
@@ -128,13 +137,13 @@ async def stream_assistant_events(
 
 
 # ---------------------------------------------------------------------------
-# 3. Account-level KEK/DEK key envelope (any-password multi-device E2EE)
+# 3. Account-level KEK/DEK key envelope (requires `full` session per spec §3)
 # ---------------------------------------------------------------------------
 
 
 @router.get("/encryption", response_model=AssistantEncryptionStatusResponse)
 async def get_assistant_encryption(
-    user: Annotated[UserView, Depends(current_user)],
+    user: Annotated[UserView, Depends(require_full_user)],
     assistant: Annotated[AssistantService, Depends(get_assistant_service)],
 ) -> AssistantEncryptionStatusResponse:
     return await assistant.get_encryption_status(user.id)
@@ -143,7 +152,7 @@ async def get_assistant_encryption(
 @router.put("/encryption", response_model=AssistantEncryptionStatusResponse)
 async def put_assistant_encryption(
     payload: PutAssistantKeyEnvelopeRequest,
-    user: Annotated[UserView, Depends(current_user)],
+    user: Annotated[UserView, Depends(require_full_user)],
     assistant: Annotated[AssistantService, Depends(get_assistant_service)],
 ) -> AssistantEncryptionStatusResponse:
     return await assistant.put_key_envelope(user_id=user.id, req=payload)
@@ -152,7 +161,7 @@ async def put_assistant_encryption(
 @router.post("/encryption/reset", response_model=ResetAssistantEncryptionResponse)
 async def reset_assistant_encryption(
     payload: ResetAssistantEncryptionRequest,
-    user: Annotated[UserView, Depends(current_user)],
+    user: Annotated[UserView, Depends(require_full_user)],
     assistant: Annotated[AssistantService, Depends(get_assistant_service)],
 ) -> ResetAssistantEncryptionResponse:
     return await assistant.reset_encryption(user_id=user.id, req=payload)
@@ -160,7 +169,7 @@ async def reset_assistant_encryption(
 
 @router.delete("/encryption", response_model=ResetAssistantEncryptionResponse)
 async def delete_assistant_encryption(
-    user: Annotated[UserView, Depends(current_user)],
+    user: Annotated[UserView, Depends(require_full_user)],
     assistant: Annotated[AssistantService, Depends(get_assistant_service)],
     confirm_wipe: Annotated[bool, Query()] = False,
     wipe_drive_vfs: Annotated[bool, Query()] = True,
@@ -175,7 +184,7 @@ async def delete_assistant_encryption(
 
 
 # ---------------------------------------------------------------------------
-# 4. Tokens Anywhere managed key reuse & auto-refresh (own-session only)
+# 4. Tokens Anywhere managed key reuse & auto-refresh (`full` + first-party only)
 # ---------------------------------------------------------------------------
 
 
@@ -190,6 +199,17 @@ async def get_assistant_tokens(
     return await assistant.get_tokens(user.id)
 
 
+@router.get("/tokens/balance", response_model=AssistantTokensBalanceView)
+async def get_assistant_tokens_balance(
+    response: Response,
+    user: Annotated[UserView, Depends(current_own_session_user)],
+    assistant: Annotated[AssistantService, Depends(get_assistant_service)],
+) -> AssistantTokensBalanceView:
+    for k, v in _NO_STORE_HEADERS.items():
+        response.headers[k] = v
+    return await assistant.get_tokens_balance(user.id)
+
+
 @router.put("/tokens", response_model=AssistantTokensView)
 async def put_assistant_tokens(
     payload: PutAssistantTokensRequest,
@@ -202,6 +222,18 @@ async def put_assistant_tokens(
     return await assistant.put_tokens(user_id=user.id, req=payload)
 
 
+@router.put("/tokens/overrides", response_model=AssistantTokensView)
+async def put_assistant_tokens_overrides(
+    payload: TokensModelOverrides,
+    response: Response,
+    user: Annotated[UserView, Depends(current_own_session_user)],
+    assistant: Annotated[AssistantService, Depends(get_assistant_service)],
+) -> AssistantTokensView:
+    for k, v in _NO_STORE_HEADERS.items():
+        response.headers[k] = v
+    return await assistant.put_tokens_overrides(user_id=user.id, req=payload)
+
+
 @router.delete("/tokens", response_model=DeleteAssistantTokensResponse)
 async def delete_assistant_tokens(
     response: Response,
@@ -212,3 +244,28 @@ async def delete_assistant_tokens(
     for k, v in _NO_STORE_HEADERS.items():
         response.headers[k] = v
     return await assistant.delete_tokens(user_id=user.id, expected_key_hash=key_hash)
+
+
+@router.post("/tokens/device/start", response_model=AssistantTokensDeviceStartView)
+async def start_assistant_tokens_device(
+    payload: StartAssistantTokensDeviceRequest,
+    response: Response,
+    user: Annotated[UserView, Depends(current_own_session_user)],
+    assistant: Annotated[AssistantService, Depends(get_assistant_service)],
+) -> AssistantTokensDeviceStartView:
+    del user
+    for k, v in _NO_STORE_HEADERS.items():
+        response.headers[k] = v
+    return await assistant.start_tokens_device_flow(req=payload)
+
+
+@router.post("/tokens/device/poll", response_model=AssistantTokensDevicePollView)
+async def poll_assistant_tokens_device(
+    payload: PollAssistantTokensDeviceRequest,
+    response: Response,
+    user: Annotated[UserView, Depends(current_own_session_user)],
+    assistant: Annotated[AssistantService, Depends(get_assistant_service)],
+) -> AssistantTokensDevicePollView:
+    for k, v in _NO_STORE_HEADERS.items():
+        response.headers[k] = v
+    return await assistant.poll_tokens_device_flow(user_id=user.id, req=payload)

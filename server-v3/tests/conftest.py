@@ -14,14 +14,14 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from aa_control.app import create_app
-from aa_control.core.config import ControlSettings
+from aa_control.core.config import ControlSettings, PreviewConfig
 from aa_control.core.errors import DeviceOfflineError
 from aa_control.core.models import RouterTokenEntry
 from aa_control.core.utc import unix_ms_to_iso, utc_now_iso
 from aa_control.infra.db.engine import create_engine
 from aa_control.infra.db.schema import metadata
 from aa_control.infra.push import PushDeliveryEnvelope
-from aa_control.infra.router_pool import OpenedRouterTunnel
+from aa_control.infra.router_pool import ActiveRouterTunnel, OpenedRouterTunnel
 
 
 @dataclass
@@ -41,7 +41,9 @@ class FakeRouterPool:
         self.calls: list[RecordedCall] = []
         self.opened_tunnels: list[dict[str, Any]] = []
         self.revoked_tunnels: list[str] = []
-        self.session_handlers: dict[str, Any] = {}
+        self.revoked_principals: list[str] = []
+        self.active_tunnels: list[ActiveRouterTunnel] = []
+        self.rpc_handlers: dict[str, Any] = {}
         self.admin_handlers: dict[str, Any] = {}
         self.offline_devices: set[str] = set()
 
@@ -89,6 +91,10 @@ class FakeRouterPool:
             for rid in self._router_ids
         ]
 
+    async def revoke_principal_tokens(self, principal: str) -> int:
+        self.revoked_principals.append(principal)
+        return 1
+
     async def open_tunnel(
         self,
         *,
@@ -97,6 +103,7 @@ class FakeRouterPool:
         ttl_seconds: int,
         e2e_key: str | None = None,
         preferred_router_ids: tuple[str, ...] = (),
+        service_methods: dict[str, tuple[str, ...]] | None = None,
     ) -> OpenedRouterTunnel:
         if device_id in self.offline_devices:
             raise DeviceOfflineError(f"device {device_id} offline on router")
@@ -112,6 +119,7 @@ class FakeRouterPool:
                 "principal": principal,
                 "e2e_key": e2e_key,
                 "tunnel_id": tid,
+                "service_methods": dict(service_methods) if service_methods is not None else None,
             }
         )
         return OpenedRouterTunnel(
@@ -124,7 +132,21 @@ class FakeRouterPool:
 
     async def revoke_tunnel(self, tunnel_id: str) -> bool:
         self.revoked_tunnels.append(tunnel_id)
+        self.active_tunnels = [t for t in self.active_tunnels if t.tunnel_id != tunnel_id]
         return True
+
+    async def list_tunnels(
+        self,
+        *,
+        device_id: str | None = None,
+        principal: str | None = None,
+    ) -> list[ActiveRouterTunnel]:
+        tunnels = list(self.active_tunnels)
+        if device_id is not None:
+            tunnels = [t for t in tunnels if t.instance_id == device_id]
+        if principal is not None:
+            tunnels = [t for t in tunnels if t.principal == principal]
+        return tunnels
 
     async def call_device_admin(
         self,
@@ -132,7 +154,7 @@ class FakeRouterPool:
         device_id: str,
         method: str,
         payload: dict[str, Any],
-        timeout: float = 3.0,
+        timeout: float = 5.0,
     ) -> dict[str, Any]:
         self.calls.append(
             RecordedCall(device_id=device_id, service="aa.v3.DeviceAdmin", method=method, payload=dict(payload))
@@ -142,36 +164,60 @@ class FakeRouterPool:
             res = handler(method, payload)
             return await res if asyncio.iscoroutine(res) else res
         if method == "ping":
-            return {"ok": True, "server_time": utc_now_iso()}
+            return {"ok": True, "device_id": device_id, "server_time": utc_now_iso(), "uptime_seconds": 10}
+        if method == "close_tunnel_sessions":
+            return {"closed": 1}
+        if method == "revoke_collaborator_clients":
+            return {"revoked_clients": 1, "closed_sessions": 1}
+        if method == "rename":
+            return {"device_name": payload.get("device_name", "")}
+        if method == "check_update":
+            return {"current_version": "3.0.0", "latest_version": None, "update_available": False}
+        if method == "pairing_start":
+            return {"device_id": device_id, "status": "awaiting_allow", "expires_at": utc_now_iso()}
+        if method in ("pairing_reveal", "pairing_status"):
+            return {
+                "pairing_id": payload.get("pairing_id", ""),
+                "device_id": device_id,
+                "status": "awaiting_approval" if method == "pairing_reveal" else "pending_reveal",
+                "expires_at": utc_now_iso(),
+                "d_pub": "A" * 43,
+                "nonce_d": "B" * 43,
+            }
         return {"ok": True}
 
-    async def call_device_sessions(
+    async def call_device_rpc(
         self,
         *,
         device_id: str,
+        service: str,
         method: str,
         payload: dict[str, Any],
         on_behalf_of: str,
         via: str,
         mcp_client: str | None = None,
-        timeout: float = 3.0,
+        timeout: float = 5.0,
     ) -> dict[str, Any]:
         meta = {"aa-on-behalf-of": on_behalf_of, "aa-via": via}
+        if via == "mcp":
+            meta["aa-caller"] = "mcp"
         if mcp_client:
             meta["aa-mcp-client"] = mcp_client
         self.calls.append(
             RecordedCall(
                 device_id=device_id,
-                service="aa.v3.Sessions",
+                service=service,
                 method=method,
                 payload=dict(payload),
                 metadata=meta,
             )
         )
-        handler = self.session_handlers.get(device_id)
+        handler = self.rpc_handlers.get(device_id)
         if handler is not None:
-            res = handler(method, payload, meta)
+            res = handler(service, method, payload, meta)
             return await res if asyncio.iscoroutine(res) else res
+        if service == "aa.v3.Device" and method == "list_projects":
+            return {"projects": []}
         return {"sessions": [], "projects": []}
 
 
@@ -183,7 +229,7 @@ class RecordingPushProvider:
     async def send(self, envelope: PushDeliveryEnvelope) -> None:
         if self._fail_remaining > 0:
             self._fail_remaining -= 1
-            raise RuntimeError("simulated APNs/FCM transient failure")
+            raise RuntimeError("simulated JPush/APNs transient failure")
         self.sent.append(envelope)
 
 
@@ -246,11 +292,26 @@ def settings() -> ControlSettings:
         database_url="sqlite+aiosqlite:///:memory:",
         redis_url="redis://localhost:6379/0",
         secret_key="test-control-secret-key",
-        public_origin="https://aa.example.test",
+        public_origin="https://api.v3.example.test",
+        web_origin="https://v3.example.test",
         password_iterations=1_000,
         fanout_timeout_seconds=0.5,
+        device_flow_min_poll_interval_seconds=0,
         push_max_attempts=3,
         push_base_backoff_seconds=1.0,
+        previews=PreviewConfig(
+            enabled=True,
+            public_enabled=True,
+            domain="aa-preview.test",
+            frp_server_addr="frp.aa-preview.test:7000",
+            frp_plugin_secret="frps-test-secret",
+            tls_ask_secret="tls-ask-test-secret",
+            default_allow_private=True,
+            default_allow_public=False,
+            default_max_active=2,
+            default_ttl_minutes=60,
+            default_max_ttl_minutes=180,
+        ),
     )
 
 
@@ -269,11 +330,35 @@ def app(
         router_pool=router_pool,
         push_provider=push_provider,
         start_push_worker=False,
+        start_drive_cleanup_worker=False,
+        start_oidc_sync_worker=False,
+        start_analytics_prewarm_worker=False,
     )
 
 
 @pytest.fixture
 async def http_client(app):
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="https://aa.example.test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="https://api.v3.example.test") as client:
         yield client
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus: int, config) -> None:  # type: ignore[no-untyped-def]
+    """Emit compact [AI-FIX-HINT] guidance ONLY when one or more tests failed/errored."""
+    if exitstatus == 0:
+        return
+    from tests.ai_failure_hints import FailedPytestCase, format_pytest_ai_hints
+
+    reports = [
+        *terminalreporter.stats.get("failed", []),
+        *terminalreporter.stats.get("error", []),
+    ]
+    failures = [
+        FailedPytestCase(nodeid=rep.nodeid, message=str(getattr(rep, "longreprtext", "")))
+        for rep in reports
+    ]
+    hint_block = format_pytest_ai_hints(failures)
+    if hint_block:
+        terminalreporter.write_line("")
+        for line in hint_block.splitlines():
+            terminalreporter.write_line(line)

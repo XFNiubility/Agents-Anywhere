@@ -1,165 +1,219 @@
+<!-- aa:block id="readme.hero" -->
 <p align="center">
-  <a href="https://www.agents-anywhere.com/en"><img src="docs/images/readme-hero-en.webp" alt="Agents Anywhere: an agent workbench across your devices. Supports Codex, Claude Code and DeepSeek Harness, with more agents coming soon." width="100%"></a>
+  <a href="https://www.agents-anywhere.com/en/download"><img src="docs/images/readme-hero-en.webp" alt="Agents Anywhere: an open-source agent workbench across your devices, showing the macOS three-pane workspace on MacBook Pro paired with iPhone Duo unfolded, with 19 built-in agents." width="100%"></a>
 </p>
 
 <p align="center">
-  <strong>Connect your work machines. Manage AI agents from desktop, mobile and Web.</strong><br>
-  Open source · Multiple agents · Sessions and workspaces · Self-hosting
+  <strong>Connect your work machines. Manage all your AI agents from desktop, phone, tablet, and Web.</strong>
 </p>
 
 <p align="center">
   <a href="https://www.agents-anywhere.com/en">Website</a> ·
   <a href="#downloads-and-access">Download</a> ·
-  <a href="https://web.agents-anywhere.com">Open Web</a> ·
-  <a href="docs/README.md">Documentation</a> ·
+  <a href="https://v3.agents-anywhere.com">Open Web</a> ·
+  <a href="docs/en/README.md">Documentation</a> ·
   <a href="README.md">简体中文</a>
 </p>
 
 <p align="center">
-  <a href="docs/releases/2.0.3.md"><img src="https://img.shields.io/badge/release-2.0.3-222222?style=flat" alt="Release 2.0.3"></a>
+  <a href="docs/releases/3.0.1.md"><img src="https://img.shields.io/badge/release-v3.0.1-222222?style=flat" alt="Release v3.0.1"></a>
+  <a href="https://www.npmjs.com/package/anywhere-cli"><img src="https://img.shields.io/badge/npm-anywhere--cli-222222?style=flat" alt="npm anywhere-cli"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-Apache--2.0-222222?style=flat" alt="Apache-2.0"></a>
-  <a href="docker/README.md"><img src="https://img.shields.io/badge/self--hosted-Docker-222222?style=flat" alt="Self-host with Docker"></a>
+  <a href="docker/README.en.md"><img src="https://img.shields.io/badge/self--hosted-Docker-222222?style=flat" alt="Self-host with Docker"></a>
 </p>
 
-**Agents Anywhere** is an open-source agent workbench across your devices. Connect a work machine running **Codex, Claude Code or DeepSeek Harness**, then view sessions, respond to requests, manage files and use terminals from desktop, mobile and Web. Agents execute tasks on the connected work machine.
+Install the desktop app or run `anywhere-cli` on your work machines to drive your coding agents from macOS, Windows, Linux, iOS, iPadOS, Android, and Web—reviewing plans, approving actions, and inspecting files and terminals from anywhere. Every task executes locally on your own hardware; see [Security and privacy](#security-and-privacy).
+<!-- /aa:block -->
 
+<!-- aa:block id="readme.agents" -->
+## One workbench. Every coding agent.
+
+<p align="center">
+  <img src="docs/images/readme-agents-en.webp" alt="Agents Anywhere icon grid of 19 built-in coding agents (Claude Code, Codex, Antigravity, DeepSeek Harness, Pi, WorkBuddy, Oh My Pi, OpenCode, Cursor, GitHub Copilot, Qoder, CodeBuddy, Qwen Code, Kimi Code, MiniMax Code, Kilo Code, Goose, Amp, and Auggie) plus more ACP v1 & v2 agents and the AAP protocol." width="100%">
+</p>
+
+Under the hood, Agents Anywhere is built on our open-source **AAP (Anywhere Agent Protocol)**—a unified protocol for cross-device, multi-client agent workbenches covering session history, streaming timelines, command approvals, plan reviews, subagents, and capability negotiation, with built-in **ACP v1 & v2** bridging. Any external ACP or AAP agent plugs straight in; explore or build with it at [**`anywhere-labs/anywhere-agent-protocol` →**](https://github.com/anywhere-labs/anywhere-agent-protocol)
+
+<details>
+<summary>View all 19 built-in agents (protocol · one-click install · native Model Gateway)</summary>
+
+| Agent | Protocol | Managed install | Native Model Gateway |
+| --- | --- | --- | --- |
+| **Claude Code** | Native AAP | ✅ | ✅ |
+| **Codex** | Native AAP | ✅ | ✅ |
+| **DeepSeek Harness** | Native AAP | Desktop / bridge plugin | Own account (read-only check) |
+| **Pi** | Native AAP | ✅ | ✅ |
+| **WorkBuddy** | Native AAP | Desktop auto-discovery | Own account (read-only check) |
+| **Antigravity** | ACP | ✅ | ✅ |
+| **Oh My Pi (`omp`)** | ACP | ✅ | ✅ |
+| **OpenCode** | ACP | ✅ | ✅ |
+| **Cursor** | ACP | ✅ | Own account (read-only check) |
+| **GitHub Copilot** | ACP | ✅ | ✅ |
+| **Qoder** | ACP | ✅ | Own account (read-only check) |
+| **CodeBuddy** | ACP | ✅ | Own account (read-only check) |
+| **Qwen Code** | ACP | ✅ | ✅ |
+| **Kimi Code** | ACP | ✅ | ✅ |
+| **MiniMax Code** | ACP | ✅ | ✅ |
+| **Kilo Code** | ACP | ✅ | ✅ |
+| **Goose** | ACP | ✅ | ✅ |
+| **Amp** | ACP | ✅ | Own account (read-only check) |
+| **Auggie** | ACP | ✅ | Own account (read-only check) |
+
+> Native Model Gateway also writes directly to `Gemini CLI` (**13 agents** total). Available controls adapt dynamically to each agent's declared capabilities, and accounts/billing follow your agent or provider's rules. [DeepSeek Harness bridge plugin (`dsh-agent-bridge`) →](https://github.com/anywhere-labs/dsh-agent-bridge)
+
+</details>
+<!-- /aa:block -->
+
+<!-- aa:block id="readme.mobile" -->
+## Mobile: iOS, iPadOS, and Android
+
+<p align="center">
+  <img src="docs/images/readme-mobile.webp" alt="Real native iPhone, Android phone, iPad, iPhone Duo foldable, and Android tablet clients showing conversations, high-risk command approvals, and multi-agent device management." width="100%">
+</p>
+
+Away from your desk, track progress through **iOS Dynamic Island Live Activities** and **instant push alerts for risky approvals**; open a split workspace on iPad, **iPhone Duo**, or **Android tablets** to inspect logs and manage agents, then pick right back up at your computer. On the same Wi-Fi or Tailscale network, pair directly with **Local Direct**—bypassing the cloud entirely, even offline. **Your phone controls the work; your connected machine runs it.**
+
+> You may have noticed our Android and iOS apps look practically identical — learn more in [the Android v3 guide](android-v3/README.md#ios-parity).
+<!-- /aa:block -->
+
+<!-- aa:block id="readme.orches" -->
+## Orches multi-agent orchestration & `@` mentions
+
+<p align="center">
+  <img src="docs/images/readme-orches-en.webp" alt="Orches multi-agent orchestration and @ cross-device collaboration: editorial overview on the left covering inline @ mentions, cross-device handoffs, and CLI & MCP setup, paired with the iPhone @ resource picker on the right." width="100%">
+</p>
+
+For example, mention `@windows-pc` or `@ios-refactor` inside a Claude Code chat on your Mac to have an agent on another machine run builds and tests, send logs back, or have Codex review a finished plan—without switching windows or copy-pasting context. Under the hood, the zero-dependency Go **`orches` CLI** uses a millisecond loopback fast-path for local commands and defaults to compact, token-saving natural-language output—see [Orches CLI](orches-cli/README.md) and the [Orches & MCP reference](docs/en/orches-and-mcp.md).
+<!-- /aa:block -->
+
+<!-- aa:block id="readme.capabilities" -->
+---
+
+<a id="features"></a>
+
+## Capabilities at a glance
+
+| What you want to do | In Agents Anywhere v3 |
+| --- | --- |
+| **Run 19+ coding agents in one place** | **Automatic discovery, managed one-click installs with bundled runtime & fastest mirrors, and one-click updates**, plus any external ACP v1 / v2 or AAP agent ([full 19-agent list](#one-workbench-every-coding-agent)). |
+| **Review plans and approve actions** | Unified timeline for reasoning, file diffs, **high-risk command approvals, and interactive plan reviews** — with queued messages, mid-run steering, compaction progress, and subscription usage tracking. |
+| **Native direct Model Gateway** | **Zero local proxy process — atomically writes native configs for 13 agents (external terminals keep working after you quit the app)**, with automatic first-takeover backup, cross-device apply matrix, and `anywhere-cli config`. |
+| **Local Direct & 1-hop relay** | **Cloudless peer-to-peer E2EE over the same Wi-Fi or Tailscale network (works offline)** via one-step QR pairing or 8-character security code, with per-device 1-hop relay controls on Desktop. |
+| **Workspaces, terminals, and previews** | Cross-device file & Git browser, rich previews, persistent PTY terminals, **authenticated HTTPS localhost port previews**, and Cloud Drive transfers with revocable short download links. |
+| **Share devices with collaborators** | Share conversations, files, and terminals on a work machine via reusable links, monitor live presence, and **revoke access in one click to disconnect immediately**. |
+| **Orches CLI & MCP** | One-click Desktop setup with synced Agent Skills, **millisecond local fast-path plus cross-device Cloud MCP**, short session handles, idempotent sends, and multiline input. |
+<!-- /aa:block -->
+
+<!-- aa:block id="readme.downloads" -->
 ## Downloads and access
 
-Install the desktop client on your work machine, then access it from your phone, tablet or Web. Use the Connector CLI to connect Linux and headless servers. Each client can connect to Cloud or a self-hosted service.
+Sign in to our official cloud service (or your self-hosted server) for the complete cross-device experience—continuing seamlessly across desktop, phone, tablet, and browser with push alerts, Dynamic Island Live Activities, synced Model Gateway profiles, Cloud Drive transfers, and Device Sharing. Desktop also works offline locally and supports **Local Direct** pairing over the same Wi-Fi or Tailscale network.
 
-**Use Web directly:** open [web.agents-anywhere.com](https://web.agents-anywhere.com) and sign up or sign in to get started. Servers are hosted in mainland China, where users can expect the best connection experience.
+**Open Web directly:** visit [v3.agents-anywhere.com](https://v3.agents-anywhere.com), or download the native v3 clients below.
 
 | Platform | Get the client |
 | --- | --- |
-| **macOS** | [Universal DMG · 2.0.3](https://modelscope.cn/models/t4wefan/deepseek-harness-desktop/resolve/master/Agents%20Anywhere-2.0.3-universal.dmg) |
-| **Windows** | [x64 installer · 2.0.3](https://modelscope.cn/models/t4wefan/deepseek-harness-desktop/resolve/master/Agents%20Anywhere%20Setup%202.0.3.exe) |
-| **iOS / iPadOS** | [Download on the App Store](https://apps.apple.com/cn/app/agents-anywhere/id6787125178) · [Join TestFlight](https://testflight.apple.com/join/GKGaut99) |
-| **Android** | [APK · 2.0.3](https://modelscope.cn/models/t4wefan/deepseek-harness-desktop/resolve/master/agents-anywhere-2.0.3-release.apk) |
-| **Web** | [Open Web](https://web.agents-anywhere.com) |
-| **Linux / headless** | [Run the Connector CLI](connector/README.md) |
+| **macOS** | [Download page](https://www.agents-anywhere.com/en/download) · [GitHub Releases (Apple Silicon / Intel)](https://github.com/anywhere-labs/Agents-Anywhere/releases) |
+| **Windows** | [Download page](https://www.agents-anywhere.com/en/download) · [GitHub Releases (x64 installer)](https://github.com/anywhere-labs/Agents-Anywhere/releases) |
+| **Linux** | [GitHub Releases (x64 / arm64)](https://github.com/anywhere-labs/Agents-Anywhere/releases) |
+| **iOS / iPadOS** | [TestFlight (recommended, v3.0)](https://testflight.apple.com/join/GKGaut99) · [App Store (legacy v2)](https://apps.apple.com/cn/app/agents-anywhere/id6787125178) |
+| **Android** | [Download page](https://www.agents-anywhere.com/en/download) · [GitHub Releases (APK)](https://github.com/anywhere-labs/Agents-Anywhere/releases) |
+| **Web** | [Open Web (v3)](https://v3.agents-anywhere.com) |
+| **CLI / Headless Linux** | `npm install -g anywhere-cli` (includes `anywhere-cli` and `orches`; see [Connector v3 docs](connector-v3/README.md)) |
 
-See the [download page](https://www.agents-anywhere.com/en/download) for platform details. Read the [upgrade guide](docs/upgrading.md) before upgrading a legacy deployment.
+**Headless Linux / CLI quick start** (Node.js ≥ 22.5):
+
+```bash
+npm install -g anywhere-cli
+anywhere-cli login          # Sign in via browser/QR (add --server https://<domain> for self-hosted)
+anywhere-cli serve          # Connect this host to your workbench; see connector-v3/README.md
+```
+
+> Hosting your own control plane and relay server? Follow the [Docker self-hosting guide](docker/README.en.md) (with [advanced modules](docker/ADVANCED_FEATURES.en.md), ready to hand directly to your AI coding assistant).
 
 <details>
-<summary>Platform requirements, installers and updates</summary>
+<summary>Platform requirements, in-app updates, and legacy v2.x archive</summary>
 
-- macOS: Universal for Apple Silicon / Intel; signed and notarized; requires macOS 13 or later.
-- Windows: x64 desktop workbench with a managed Connector; the current installer is not code signed.
-- Android: Android 8.0 or later.
-- iOS / iPadOS: download from the App Store, or install the beta through TestFlight; beta availability is shown on the invitation page.
-- Linux / headless: run the Connector on the work machine and control it from another client.
-
-The macOS, Windows and Android files are **Agents Anywhere** installers hosted in the ModelScope repository `t4wefan/deepseek-harness-desktop`; the same files are also attached to the [v2.0.3 GitHub Release](https://github.com/anywhere-labs/Agents-Anywhere/releases/tag/v2.0.3). Historical 0.1.x GitHub Releases are not the 2.0 download channel. In-app update addresses in 2.0.3 and earlier clients are placeholders; download manually using the links above. Starting with 2.1.0, **Update now** in Desktop (macOS, Windows) and Android downloads the latest installer from the official site.
-
-`main` is the current development branch. New source fixes may not yet be included in the 2.0.3 installers. Each client and service releases PATCH versions independently, and database schema revisions are numbered separately; see the [versioning rules](docs/versioning.md). See the [2.0.3 release notes](docs/releases/2.0.3.md) for release scope.
+- **macOS**: Apple Silicon / Intel, signed and notarized, with silent in-app updates.
+- **Windows**: x64 desktop workbench (with managed local Connector and one-click `anywhere-cli` / `orches` PATH installation) and silent in-place updates.
+- **Linux / headless servers**: Node.js ≥ 22.5; install with `npm install -g anywhere-cli` and connect via `anywhere-cli serve`.
+- **iOS / iPadOS**: Native SwiftUI Liquid Glass app tailored for iPhone, iPad, and **iPhone Duo** foldables (with Live Activities & push notifications), iOS / iPadOS 26+; install the latest 3.0 release via **TestFlight** (the App Store listing is still legacy v2 and cannot pair with 3.0).
+- **Android**: Native Jetpack Compose app for phones, tablets, and foldables (Android 10+ / API 29+), with in-app update checking and verified direct-APK upgrades.
+- **Release tracks & v2 archive**: `main` tracks v3; the latest stable release is [v3.0.0](docs/releases/3.0.0.md) (see [CHANGELOG.md](CHANGELOG.md)). Legacy v2.x and early prototype code has been archived to Git tag `archive/deprecated-final`; historical release notes remain in [2.2.0](docs/releases/2.2.0.md), [2.0.3](docs/releases/2.0.3.md), and the [upgrade guide](docs/upgrading.md).
 
 </details>
+<!-- /aa:block -->
 
+<!-- aa:block id="readme.sponsors" -->
 <details open>
 <summary>❤️ Sponsors</summary>
 
 | Logo | Description |
 | --- | --- |
 | <a href="https://dshdesktop.cn/sponsors/wuying"><img src="docs/images/sponsors/wuying-cloud-computer-logo.png" alt="Alibaba Cloud Wuying Cloud Computer" width="96"></a> | [**Alibaba Cloud · Wuying Cloud Computer**](https://dshdesktop.cn/sponsors/wuying)<br>Thank you to **Alibaba Cloud** Wuying Cloud Computer for sponsoring this project! Wuying Cloud Computer Personal Edition provides cloud computers for individual users, hosting computing resources, storage, and desktop environments in the cloud. Access your computer from a variety of devices and choose specifications to suit your needs, whether for remote work, learning, development, or light creative tasks.<br><br>[**Open WeChat to register →**](https://dshdesktop.cn/sponsors/wuying) |
-| <a href="https://88api.ai/sign-up?aff=vQMT"><img src="docs/images/sponsors/88api-logo.png" alt="88API" width="120"></a> | [**88API Token Aggregation Platform**](https://88api.ai/sign-up?aff=vQMT)<br><br>🧠 Access language and coding models including GPT, Claude, Gemini, Grok, DeepSeek, Kimi, and GLM;<br>🎨 Image models: GPT-Image, Gemini, Grok, and more;<br>🎬 Video models: Seedance, Veo, MiniMax H3, Kling, Grok, and more;<br>🎙️ Speech capabilities: Whisper, TTS, and more. From copywriting and image generation and editing to video generation and voiceovers.<br>🎁 New users receive trial credits upon registration to test model capabilities. Live customer support is available on the site!<br>👉 Operated by a registered Hong Kong company · Stable availability · Fully operational, full-capability service · No reduced model intelligence · Invoices available<br><br>[**Sign up now →**](https://88api.ai/sign-up?aff=vQMT) |
+| <a href="https://modelgo.ai/?utm_source=agents-anywhere&utm_medium=sponsorship&utm_content=readme&campaign_id=agents-anywhere&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/sponsors/modelgo-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/images/sponsors/modelgo-logo-light.svg"><img src="docs/images/sponsors/modelgo-logo-light.svg" alt="ModelGo" width="120"></picture></a> | [**ModelGo**](https://modelgo.ai/?utm_source=agents-anywhere&utm_medium=sponsorship&utm_content=readme&campaign_id=agents-anywhere&ad_group_id=readme)<br>Thanks to **ModelGo** for sponsoring this project! ModelGo is an all-in-one AI model aggregation platform for developers, teams, and enterprises, offering Claude, GPT, Gemini, DeepSeek, and the latest image, audio, and video multimodal models. It supports both OpenAI and Anthropic protocols with 99.99% uptime and 24/7 technical support. Every call is itemized in a visual dashboard with budget and spending-limit controls. **Sign up for [40% off DeepSeek V4.1 Flash](https://modelgo.ai/?utm_source=agents-anywhere&utm_medium=sponsorship&utm_content=readme&campaign_id=agents-anywhere&ad_group_id=readme), plus up to $25 in bonus credit on your first top-up.** |
+| <a href="https://88api.net/sign-up?aff=vQMT"><img src="docs/images/sponsors/88api-logo.png" alt="88API" width="120"></a> | [**88API Token Aggregation Platform**](https://88api.net/sign-up?aff=vQMT)<br><br>🧠 Access language and coding models including GPT, Claude, Gemini, Grok, DeepSeek, Kimi, and GLM;<br>🎨 Image models: GPT-Image, Gemini, Grok, and more;<br>🎬 Video models: Seedance, Veo, MiniMax H3, Kling, Grok, and more;<br>🎙️ Speech capabilities: Whisper, TTS, and more. From copywriting and image generation and editing to video generation and voiceovers.<br>🎁 New users receive trial credits upon registration to test model capabilities. Live customer support is available on the site!<br>👉 Operated by a registered Hong Kong company · Stable availability · Fully operational, full-capability service · No reduced model intelligence · Invoices available<br><br>[**Sign up now →**](https://88api.net/sign-up?aff=vQMT) |
 | <a href="https://www.qiniu.com/ai/free-models/conatus-2026?utm_source=agents-anywhere&utm_medium=oss&utm_campaign=comatus_202611&utm_content=readme"><img src="docs/images/sponsors/qiniu-logo.png" alt="Qiniu Cloud" width="96"></a> | [**Qiniu Cloud**](https://www.qiniu.com/ai/free-models/conatus-2026?utm_source=agents-anywhere&utm_medium=oss&utm_campaign=comatus_202611&utm_content=readme)<br>Thanks to **Qiniu Cloud** for sponsoring this project! Qiniu Cloud (02567.HK) runs an enterprise-grade MaaS platform that gives one-stop access to 150+ leading models worldwide. It is compatible with the protocols of major model vendors, covers text, image, audio, video, and file processing, and serves more than 1.8 million enterprise developers. **New enterprise users get 20 million free tokens; as a year-end offer, new users can [get up to 1 billion free tokens per day](https://www.qiniu.com/ai/free-models/conatus-2026?utm_source=agents-anywhere&utm_medium=oss&utm_campaign=comatus_202611&utm_content=readme).** |
 | <a href="https://api.fenno.ai/register?aff=KD6EH7CQCF3C&redirect=%2Fpurchase%3Ftab%3Dsubscription%26plan_id%3D12&utm_source=agents-anywhere&utm_medium=oss&utm_campaign=fenno_202611&utm_content=readme"><img src="docs/images/sponsors/fenno-logo.png" alt="Fenno.ai" width="96"></a> | [**Fenno.ai**](https://api.fenno.ai/register?aff=KD6EH7CQCF3C&redirect=%2Fpurchase%3Ftab%3Dsubscription%26plan_id%3D12&utm_source=agents-anywhere&utm_medium=oss&utm_campaign=fenno_202611&utm_content=readme)<br>Thanks to **Fenno.ai** for sponsoring this project! Fenno.ai is an API relay service built for coding, focused on Codex. It brings GPT, Claude, Grok, and other coding models under a single API key, supports both the OpenAI and Anthropic protocols, and connects directly to Codex, Claude Code, Cline, OpenCode, and other popular coding tools. Business-to-business settlement and invoicing are available for both mainland China and overseas entities. **New users can [try $50 of credit for $1.99](https://api.fenno.ai/register?aff=KD6EH7CQCF3C&redirect=%2Fpurchase%3Ftab%3Dsubscription%26plan_id%3D12&utm_source=agents-anywhere&utm_medium=oss&utm_campaign=fenno_202611&utm_content=readme); invite friends to earn up to 20% commission — the more you invite, the more you earn.** |
 
 </details>
+<!-- /aa:block -->
 
-## Agents and workspaces
+<!-- aa:block id="readme.security" -->
+## Security and privacy
 
-<p align="center">
-  <img src="docs/images/readme-workbench.webp" alt="Windows workbench: devices, projects and sessions on the left; an agent's task result on the right." width="100%">
-</p>
-
-<a id="features"></a>
-
-| What you want to do | In Agents Anywhere |
-| --- | --- |
-| **Manage projects and sessions** | Switch between devices, projects and sessions, and follow progress through live timelines. |
-| **Approve actions and respond to requests** | Respond to approvals and input requests; interrupt or continue tasks where the runtime supports it. |
-| **Browse files and use terminals** | Browse and preview files, upload and download attachments, and open remote shells and interactive terminals. |
-| **Configure agents** | Configure Codex, Claude Code and DSH; choose models, permissions and actions from the capabilities each runtime supports. |
-
-A runtime is the component that runs or connects an agent on your work machine. Model accounts and usage charges follow the rules of the agent you use. Capabilities vary by runtime; follow the options shown in the client. [Connect DSH →](dsh-bridge-next/README.md)
-
-## Desktop, mobile and Web
-
-<p align="center">
-  <img src="docs/images/readme-mobile.webp" alt="Real iPhone, iPad and Android clients: following conversations, continuing work and answering an agent's input request." width="100%">
-</p>
-
-Check progress and reply from your phone, open the workspace on your tablet, then continue at your computer. Sign in to the same service and account to access your devices and sessions from different clients.
-
-**Your phone controls the work; the connected machine runs it.** Keep that machine powered on and online, with its Connector and runtime running. The iPad capture shows an agent waiting for the user’s input. Screenshots retain their original interface language.
-
-## First use
-
-1. **Sign in to a service.** Install a client or open Web. Sign in to Cloud or enter your self-hosted service address.
-2. **Connect your work machine.** Desktop includes a managed local Connector; servers and headless machines use the [Connector CLI](connector/README.md).
-3. **Prepare your agent and project.** Configure the runtime, account and working directory on that machine, then open or create a session.
-4. **Access from another device.** Sign in to the same service and account from your phone, tablet or another computer.
-
-See [Getting started](docs/getting-started.md) for pairing steps, login troubleshooting and background operation.
-
-## Execution and self-hosting
-
-Agents use the workspace and permissions of the Connector machine. Connect to Cloud or deploy the Agents Anywhere service on your own server.
+Agents execute exclusively on your own work machine with your local workspace and permissions. Each machine chooses its own protection level anytime under **Device Settings › Remote & Encryption**:
 
 ```mermaid
 flowchart LR
-    Clients["Desktop · Mobile · Web"] <-->|"Access and control"| Server["Agents Anywhere Server"]
-    Server <-->|"Connector RPC"| Connector["Connector on your work machine"]
-    Connector <--> Agents["Codex · Claude Code · DSH"]
-    Connector <--> Workspace["Workspace · Files · Terminal"]
+    Clients["macOS · Windows · Linux<br/>iOS · iPadOS · Android · Web"] <-->|"Encrypted Connection<br/>(Standard / E2EE)"| Server["Control Plane & Relay<br/>(Official Cloud or Self-Hosted)"]
+    Clients <-.->|"Local Direct (Same Wi-Fi / Tailscale)<br/>Always End-to-End Encrypted"| Connector
+    Server <-->|"Device Connection"| Connector["Work Machine · anywhere-cli / Desktop"]
+    Connector <--> Agents["19 Built-in Agents + Any ACP / AAP"]
+    Connector <--> Workspace["Local Workspace · Files · Terminals · Previews"]
 ```
 
-Session content, timelines and uploaded attachments may pass through or be stored by Server. With self-hosting, your instance handles this server-side data.
+- **Standard Protection**: Protected in transit with TLS. The cloud relays traffic and **never stores conversation contents or code files**; it only temporarily keeps basic details (session titles, device names, agent names, and to-do progress) so cross-device lists, notifications, and Live Activities work.
+- **End-to-End Encryption (8-character security code pairing)**: Establishes an end-to-end encrypted channel verified via an 8-character security code you compare across both devices. **The server never obtains session titles, folder names, or conversation contents**, and cloud external tool access stays off by design.
+- **Local Direct (LAN / Virtual LAN)**: On the same Wi-Fi or Tailscale network, your phone, tablet, or another laptop can connect directly peer-to-peer (even offline) with mandatory end-to-end encryption and optional single-hop relay controls.
+- **Sync Encryption (PIN)**: Optional passphrase-based encryption for cloud-synced Model Gateway configs and keys so only your devices can decrypt them.
 
-<a id="self-hosting-quickstart"></a>
+Want to host on your own server? Follow the complete [**Docker self-hosting guide**](docker/README.en.md) (and [advanced features for S3/MinIO, FRP previews, and push](docker/ADVANCED_FEATURES.en.md)) — you can also hand them directly to your AI coding assistant (such as Claude Code, Codex, or Antigravity) to verify prerequisites, generate secrets, and complete the deployment for you.
+<!-- /aa:block -->
 
-### Deploy with Docker
-
-After cloning the repository, run from its root. Replace the example password and secret first:
-
-```bash
-POSTGRES_PASSWORD=replace-with-a-strong-password \
-AGENT_SERVER_SECRET=replace-with-a-long-random-secret \
-docker compose -f docker/docker-compose.postgres.yml up --build
-```
-
-Open `http://127.0.0.1:5174`, retrieve the setup token from Server logs and create the first administrator. Compose includes PostgreSQL, Redis, a migration job and the Server hosting the static Web client.
-
-[Deployment guide](docker/README.md) · [Backups and upgrades](docs/upgrading.md) · [Server documentation](server/README.md)
-
+<!-- aa:block id="readme.developers" -->
 <a id="architecture-and-source"></a>
 
 ## For developers
 
-Development uses **Python 3.12+ / uv / Node.js 22 / Corepack + Yarn**. Start with the [development guide](docs/development.md) for source setup and headless checks. Most detailed guides currently use Chinese.
+Development uses **Node.js ≥ 22.5 (Corepack + Yarn 4), Python 3.12+ (`uv`), Go ≥ 1.24, Xcode 26+ (iOS), and JDK 17 (Android)**. Each subproject installs and tests independently; see the [v3 Development Guide](docs/en/development.md), [Architecture Reference](docs/en/architecture.md), and [AGENTS.md](AGENTS.md).
 
 | What to explore | Start here |
 | --- | --- |
-| Architecture and API | [Server architecture](docs/server-architecture.md) · [API documentation](docs/api/README.md) |
-| Agent integrations and local execution | [Connector](connector/README.md) · [Runtime protocol](docs/runtime-protocol/README.md) |
-| Web and desktop clients | [Web source](web-next/) · [Desktop Workbench](desktop-workbench/README.md) |
-| Native mobile clients | [Android](android/README.md) · [iOS source](ios/) |
-| DSH integration | [DSH Bridge Next](dsh-bridge-next/README.md) |
-| More documentation | [Documentation index](docs/README.md) · [Protocol contracts](contracts/) |
+| Work-machine host & `anywhere-cli` | [Connector v3](connector-v3/README.md) |
+| Control plane backend | [Server v3](server-v3/README.md) |
+| Web and desktop clients | [Web v3](web-v3/README.md) · [Desktop v3](desktop-v3/README.md) |
+| Native mobile clients | [iOS / iPadOS v3](ios-v3/README.md) · [Android v3](android-v3/README.md) |
+| Multi-agent orchestration CLI (Go) | [Orches CLI](orches-cli/README.md) |
+| Architecture, contracts & docs | [Documentation Index (EN)](docs/en/README.md) · [Protocols & Contracts](docs/en/protocols-and-contracts.md) · [Env Vars & Ports](docs/en/env-and-ports.md) · [Open AAP Protocol](https://github.com/anywhere-labs/anywhere-agent-protocol) · [Changelog](CHANGELOG.md) |
 
-Report problems in [Issues](https://github.com/anywhere-labs/Agents-Anywhere/issues) or contribute through [Pull Requests](https://github.com/anywhere-labs/Agents-Anywhere/pulls). Include the client version, operating system, runtime type and reproduction steps, with credentials removed from logs.
+Report issues in [Issues](https://github.com/anywhere-labs/Agents-Anywhere/issues) or contribute via [Pull Requests](https://github.com/anywhere-labs/Agents-Anywhere/pulls). Include your client version, OS, agent runtime, and reproduction steps, and strip any credentials or secrets from logs.
+<!-- /aa:block -->
 
+<!-- aa:block id="readme.community" -->
 <a id="cloud-access-and-community"></a>
 
 ## Community and feedback
 
-Join the community to share your experience, report problems or contribute. Scan a code to join WeChat or QQ. Self-hosted accounts are managed by your own administrator.
+Join the community to share your experience, report problems, or contribute. Scan a code to join WeChat or QQ.
 
 | WeChat | QQ |
 | --- | --- |
 | <img src="docs/contact/wechat-beta.png" alt="WeChat community QR code" width="160"> | <img src="docs/contact/qq-beta.png" alt="QQ community QR code" width="160"> |
+<!-- /aa:block -->
 
+<!-- aa:block id="readme.license" -->
 ## License
 
 Released under the [Apache License 2.0](LICENSE). The notice for code previously published under MIT is kept in [NOTICE](NOTICE). By contributing, you agree to license your contribution under the same terms. Third-party code and assets in this repository remain under their own licenses and terms; see [image sources and reproduction](docs/readme-artwork/README.md) for product screenshot and brand-asset notes.
+<!-- /aa:block -->
